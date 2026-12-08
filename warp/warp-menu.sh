@@ -302,7 +302,8 @@ PY
         }],
         mtu:$p.mtu,
         reserved:$p.reserved,
-        remoteDNS:$p.dns
+        remoteDNS:$p.dns,
+        noKernelTun:true
       }}
   ' > "$outbound_json"
   rm -f "$profile_json"
