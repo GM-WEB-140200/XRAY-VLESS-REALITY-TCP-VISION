@@ -45,7 +45,8 @@ REALITY использует TLS-рукопожатие целевого сай�
 Распакуй архив на чистый или уже работающий Ubuntu VPS и выполни:
 
 ```bash
-cd xray-reality-menu
+git clone https://github.com/GM-WEB-140200/XRAY-VLESS-REALITY-TCP-VISION.git
+cd XRAY-VLESS-REALITY-TCP-VISION
 sudo bash ./xray-reality-menu.sh
 ```
 
