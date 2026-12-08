@@ -7,6 +7,10 @@ readonly CONFIG="/usr/local/etc/xray/config.json"
 readonly XRAY_BIN="/usr/local/bin/xray"
 readonly GEO_DIR="/usr/local/share/xray"
 readonly BACKUP_DIR="/usr/local/etc/xray/backups"
+readonly STATE_FILE="/etc/xray-reality-menu/state.json"
+readonly INBOUND_TAG="vless-reality-in"
+readonly WARP_TAG="warp-out"
+readonly WARP_RULE_TAG="xray-reality-menu-warp"
 readonly GEOIP_URL="https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/geoip.dat"
 readonly GEOSITE_URL="https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/geosite.dat"
 
@@ -24,6 +28,7 @@ command -v jq >/dev/null 2>&1 || die "Не найден jq."
 command -v python3 >/dev/null 2>&1 || die "Не найден python3."
 command -v curl >/dev/null 2>&1 || die "Не найден curl."
 getent group xray >/dev/null 2>&1 || die "Не найдена группа xray."
+[[ -s "$STATE_FILE" ]] || die "Не найден файл состояния меню Xray: $STATE_FILE"
 
 WORK_DIR="$(mktemp -d)"
 install -d -o root -g xray -m 0755 "$GEO_DIR"
@@ -150,13 +155,19 @@ else
     > "$WORK_DIR/outbound.json"
 fi
 
+WARP_USERS="$(jq -c '[.clients[]? | select(.warp == true) | .name]' "$STATE_FILE")"
 CANDIDATE="$(mktemp "$(dirname "$CONFIG")/config.cascade.XXXXXX")"
-jq --arg tag "$TAG" --slurpfile cascade "$WORK_DIR/outbound.json" '
+jq --arg tag "$TAG" --arg inbound "$INBOUND_TAG" --arg warp_tag "$WARP_TAG" \
+  --arg warp_rule "$WARP_RULE_TAG" --argjson warp_users "$WARP_USERS" \
+  --slurpfile cascade "$WORK_DIR/outbound.json" '
   .outbounds as $old
   | ([$old[]? | select(.tag == "direct")] | first // {tag:"direct",protocol:"freedom"}) as $direct
   | ([$old[]? | select(.tag == "block")] | first // {tag:"block",protocol:"blackhole"}) as $block
   | .outbounds = ([$old[]? | select(.tag != "direct" and .tag != "block" and .tag != $tag)] + [$direct,$block,$cascade[0]])
   | .routing = ((.routing // {}) + {domainStrategy:"IPIfNonMatch",rules:[
+      (if ($warp_users | length) > 0 then
+        {type:"field",inboundTag:[$inbound],user:$warp_users,outboundTag:$warp_tag,ruleTag:$warp_rule}
+       else empty end),
       {type:"field",outboundTag:"direct",domain:["ext:geosite.dat:ru-available-only-inside","regexp:.*\\.ru$","regexp:.*\\.su$","regexp:.*\\.xn--p1ai$"]},
       {type:"field",outboundTag:"direct",ip:["ext:geoip.dat:ru"]},
       {type:"field",outboundTag:"block",domain:["geosite:category-ads-all"]},
