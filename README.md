@@ -79,7 +79,7 @@ sudo bash ./xray-reality-menu.sh
 sudo /usr/local/bin/xray-reality-menu
 ```
 
-Клиентская ссылка использует `security=reality`, `type=tcp`, `flow=xtls-rprx-vision`, `fp=chrome`, `sni`, `pbk` и персональный `sid`. Клиентское приложение должно поддерживать VLESS + REALITY + Vision и актуальный формат REALITY.
+Клиентская ссылка использует `security=reality`, `type=tcp`, `flow=xtls-rprx-vision`, `fp=firefox`, `sni`, `pbk` и персональный `sid`. Fingerprint в ссылке фиксирован на Firefox. SNI не зашит в код: при установке администратор вводит домен REALITY target и отдельно может указать SNI; по умолчанию SNI равен введённому домену target. Никакой Google-домен автоматически не подставляется. Клиентское приложение должно поддерживать VLESS + REALITY + Vision и актуальный формат REALITY.
 
 ## Каскадная маршрутизация
 
