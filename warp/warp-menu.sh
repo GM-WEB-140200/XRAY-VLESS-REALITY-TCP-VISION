@@ -179,8 +179,11 @@ try:
         raise ValueError("порт Endpoint вне диапазона")
 
     allowed_ips = multi("peer", "allowedips") or ["0.0.0.0/0", "::/0"]
-    for network in allowed_ips:
-        ipaddress.ip_network(network, strict=False)
+    parsed_allowed = [ipaddress.ip_network(network, strict=False) for network in allowed_ips]
+    if not any(item.version == 4 and item.prefixlen == 0 for item in parsed_allowed):
+        raise ValueError("AllowedIPs должен включать 0.0.0.0/0 для полного IPv4-маршрута")
+    if not any(item.version == 6 and item.prefixlen == 0 for item in parsed_allowed):
+        raise ValueError("AllowedIPs должен включать ::/0 для полного IPv6-маршрута; иначе возможна утечка IPv6")
 
     dns = []
     for value in multi("interface", "dns"):
