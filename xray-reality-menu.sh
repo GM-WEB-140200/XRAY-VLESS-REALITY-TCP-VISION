@@ -238,7 +238,7 @@ build_vless_link() {
   spider_x="$(jq -er --arg n "$name" '.clients[] | select(.name == $n) | .spider_x' <<< "$state")"
   [[ "$endpoint" == *:* ]] && endpoint="[$endpoint]"
   spider_x="${spider_x#/}"
-  printf 'vless://%s@%s:443?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F%s&type=tcp&flow=xtls-rprx-vision#%s\n' \
+  printf 'vless://%s@%s:443?encryption=none&security=reality&sni=%s&fp=firefox&pbk=%s&sid=%s&spx=%%2F%s&type=tcp&flow=xtls-rprx-vision#%s\n' \
     "$uuid" "$endpoint" "$(jq -r '.server_name' <<< "$state")" \
     "$(jq -r '.public_key' <<< "$state")" "$sid" "$spider_x" "$name"
 }
