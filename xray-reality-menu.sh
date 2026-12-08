@@ -1,0 +1,457 @@
+#!/usr/bin/env bash
+# Xray VLESS + REALITY + TCP + Vision installer and client manager.
+# Designed for Ubuntu 22.04/24.04. Existing Xray config is preserved and extended.
+set -Eeuo pipefail
+
+readonly CONFIG="/usr/local/etc/xray/config.json"
+readonly XRAY_BIN="/usr/local/bin/xray"
+readonly XRAY_SERVICE="xray"
+readonly STATE_DIR="/etc/xray-reality-menu"
+readonly STATE_FILE="$STATE_DIR/state.json"
+readonly BACKUP_DIR="/usr/local/etc/xray/backups"
+readonly MENU_BIN="/usr/local/bin/xray-reality-menu"
+readonly MODULE_DIR="/usr/local/lib/xray-reality-menu"
+readonly CASCADE_SETUP="$MODULE_DIR/cascade-setup.sh"
+readonly GEO_UPDATE="$MODULE_DIR/renew-geo.sh"
+readonly INBOUND_TAG="vless-reality-in"
+readonly SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
+
+info() { printf '\n[+] %s\n' "$*"; }
+warn() { printf '\n[!] %s\n' "$*" >&2; }
+die() { printf '\n[ОШИБКА] %s\n' "$*" >&2; exit 1; }
+
+require_root() {
+  if [[ "$EUID" -ne 0 ]]; then
+    command -v sudo >/dev/null 2>&1 || die "Запусти скрипт от root (sudo не найден)."
+    exec sudo -E bash "$SCRIPT_PATH" "$@"
+  fi
+}
+
+check_ubuntu() {
+  [[ -r /etc/os-release ]] || die "Не найден /etc/os-release."
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  [[ "${ID:-}" == "ubuntu" ]] || die "Поддерживается Ubuntu 22.04/24.04. Обнаружено: ${PRETTY_NAME:-unknown}."
+  [[ "${VERSION_ID:-}" == "22.04" || "${VERSION_ID:-}" == "24.04" ]] \
+    || warn "Версия Ubuntu ${VERSION_ID:-unknown} не входит в проверенный диапазон 22.04/24.04."
+}
+
+ensure_packages() {
+  local missing=()
+  command -v curl >/dev/null 2>&1 || missing+=(curl)
+  command -v jq >/dev/null 2>&1 || missing+=(jq)
+  command -v openssl >/dev/null 2>&1 || missing+=(openssl)
+  command -v ss >/dev/null 2>&1 || missing+=(iproute2)
+  command -v qrencode >/dev/null 2>&1 || missing+=(qrencode)
+  command -v python3 >/dev/null 2>&1 || missing+=(python3)
+  command -v timeout >/dev/null 2>&1 || missing+=(coreutils)
+  if ((${#missing[@]})); then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends ca-certificates "${missing[@]}"
+  fi
+}
+
+port_in_use() {
+  ss -ltnH 2>/dev/null | awk -v p="$1" '$4 ~ (":" p "$") { found=1 } END { exit !found }'
+}
+
+install_xray_if_needed() {
+  local config_existed="no" default_backup
+  [[ ! -s "$CONFIG" ]] || config_existed="yes"
+  if [[ -x "$XRAY_BIN" ]] && systemctl list-unit-files "${XRAY_SERVICE}.service" --no-legend 2>/dev/null | grep -q "^${XRAY_SERVICE}.service"; then
+    info "Найдена существующая установка Xray: $("$XRAY_BIN" version 2>/dev/null | head -n 1)"
+    return 0
+  fi
+
+  info "Скачиваю официальный установщик Xray"
+  local installer
+  installer="$(mktemp /tmp/xray-install.XXXXXX.sh)"
+  curl --fail --location --show-error --retry 4 --retry-all-errors \
+    --connect-timeout 20 --max-time 300 \
+    "https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh" \
+    -o "$installer" || { rm -f "$installer"; die "Не удалось скачать официальный установщик Xray."; }
+  if ! bash "$installer" install; then
+    rm -f "$installer"
+    die "Официальный установщик Xray завершился с ошибкой."
+  fi
+  rm -f "$installer"
+  [[ -x "$XRAY_BIN" ]] || die "Xray не найден после установки."
+  if [[ "$config_existed" == "no" && -s "$CONFIG" ]]; then
+    install -d -o root -g root -m 0700 "$BACKUP_DIR"
+    default_backup="$BACKUP_DIR/config.json.generated-by-xray-install.$(date -u +%Y%m%dT%H%M%SZ).$$"
+    cp -a "$CONFIG" "$default_backup"
+    rm -f "$CONFIG"
+    info "Стандартный пример конфига Xray сохранён отдельно: $default_backup"
+  fi
+  systemctl list-unit-files "${XRAY_SERVICE}.service" --no-legend 2>/dev/null | grep -q "^${XRAY_SERVICE}.service" \
+    || die "Не найден systemd-сервис xray.service."
+}
+
+ensure_layout() {
+  getent group xray >/dev/null 2>&1 || die "Не найдена системная группа xray после установки Xray."
+  install -d -o root -g xray -m 0750 "$(dirname "$CONFIG")"
+  install -d -o root -g root -m 0700 "$STATE_DIR"
+  install -d -o root -g xray -m 0700 "$BACKUP_DIR"
+
+  if [[ ! -e "$CONFIG" ]]; then
+    cat > "$CONFIG" <<'JSON'
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [],
+  "outbounds": [{"protocol": "freedom", "tag": "direct"}]
+}
+JSON
+    chown root:xray "$CONFIG"
+    chmod 0640 "$CONFIG"
+  fi
+
+  jq -e 'type == "object" and (.inbounds == null or (.inbounds | type == "array")) and (.outbounds == null or (.outbounds | type == "array"))' "$CONFIG" >/dev/null 2>&1 \
+    || die "Существующий config.json повреждён или имеет неожиданный формат. Он не изменён."
+}
+
+valid_dns_name() {
+  [[ "$1" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]
+}
+
+normalize_endpoint() {
+  python3 - "$1" <<'PY'
+import ipaddress
+import re
+import sys
+value = sys.argv[1].strip()
+if value.startswith("[") and value.endswith("]"):
+    value = value[1:-1]
+try:
+    ip = ipaddress.ip_address(value)
+    print(ip.compressed)
+    raise SystemExit(0)
+except ValueError:
+    pass
+parts = value.rstrip(".").split(".")
+if len(value) > 253 or len(parts) < 2 or not value or any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", p) for p in parts):
+    raise SystemExit(1)
+print(value.rstrip(".").lower())
+PY
+}
+
+generate_reality_keys() {
+  local output derived
+  output="$("$XRAY_BIN" x25519 2>&1)" || die "Команда xray x25519 завершилась ошибкой."
+  REALITY_PRIVATE_KEY="$(awk -F': ' '/^Private[[:space:]]*[Kk]ey:/ {print $NF; exit}' <<< "$output" | tr -d '\r')"
+  REALITY_PASSWORD="$(awk -F': ' '/^Public[[:space:]]*[Kk]ey:/ || /^Password/ {print $NF; exit}' <<< "$output" | tr -d '\r')"
+
+  # Xray releases have used several labels for the client-side public key.
+  if [[ -z "$REALITY_PASSWORD" && -n "$REALITY_PRIVATE_KEY" ]]; then
+    derived="$("$XRAY_BIN" x25519 -i "$REALITY_PRIVATE_KEY" 2>&1 || true)"
+    REALITY_PASSWORD="$(awk -F': ' '/^Public[[:space:]]*[Kk]ey:/ || /^Password/ {print $NF; exit}' <<< "$derived" | tr -d '\r')"
+  fi
+
+  [[ -n "$REALITY_PRIVATE_KEY" && -n "$REALITY_PASSWORD" ]] \
+    || die "Не удалось распознать вывод xray x25519. Обнови Xray и повтори установку."
+}
+
+new_temp_config() { mktemp "$(dirname "$CONFIG")/config.json.tmp.XXXXXX"; }
+new_temp_state() { mktemp "$STATE_DIR/state.json.tmp.XXXXXX"; }
+
+validate_xray_config() {
+  "$XRAY_BIN" run -test -config "$1"
+}
+
+apply_config_and_state() {
+  local candidate_config="$1" candidate_state="$2"
+  local stamp backup_config backup_state had_state="no" config_stage state_stage
+
+  validate_xray_config "$candidate_config" \
+    || { rm -f "$candidate_config" "$candidate_state"; die "Xray отклонил новую конфигурацию. Текущие файлы не изменены."; }
+
+  stamp="$(date -u +%Y%m%dT%H%M%SZ).$$"
+  backup_config="$BACKUP_DIR/config.json.$stamp"
+  backup_state="$BACKUP_DIR/state.json.$stamp"
+  cp -a "$CONFIG" "$backup_config"
+  if [[ -s "$STATE_FILE" ]]; then
+    cp -a "$STATE_FILE" "$backup_state"
+    had_state="yes"
+  fi
+
+  config_stage="$CONFIG.stage.$$"
+  state_stage="$STATE_FILE.stage.$$"
+  install -o root -g xray -m 0640 "$candidate_config" "$config_stage"
+  install -o root -g root -m 0600 "$candidate_state" "$state_stage"
+  if ! mv -f "$config_stage" "$CONFIG"; then
+    rm -f "$config_stage" "$state_stage" "$candidate_config" "$candidate_state"
+    die "Не удалось применить новый config.json. Действующая конфигурация не изменена."
+  fi
+  if ! mv -f "$state_stage" "$STATE_FILE"; then
+    cp -a "$backup_config" "$CONFIG"
+    rm -f "$config_stage" "$state_stage" "$candidate_config" "$candidate_state"
+    die "Не удалось применить файл состояния. config.json восстановлен из резервной копии."
+  fi
+  rm -f "$candidate_config" "$candidate_state"
+
+  if ! systemctl restart "$XRAY_SERVICE" || ! systemctl is-active --quiet "$XRAY_SERVICE"; then
+    warn "Xray не запустился с новой конфигурацией. Восстанавливаю предыдущие файлы."
+    cp -a "$backup_config" "$CONFIG"
+    if [[ "$had_state" == "yes" ]]; then
+      cp -a "$backup_state" "$STATE_FILE"
+    else
+      rm -f "$STATE_FILE"
+    fi
+    systemctl restart "$XRAY_SERVICE" || true
+    die "Предыдущая конфигурация восстановлена. Диагностика: journalctl -u xray -n 100 --no-pager"
+  fi
+
+  if [[ "$had_state" == "yes" ]]; then
+    info "Изменения применены. Резервные копии: $backup_config и $backup_state"
+  else
+    info "Изменения применены. Резервная копия: $backup_config"
+  fi
+}
+
+install_menu_modules() {
+  install -d -o root -g root -m 0755 "$MODULE_DIR"
+  if [[ -f "$SCRIPT_DIR/cascade/cascade-setup.sh" ]]; then
+    install -o root -g root -m 0750 "$SCRIPT_DIR/cascade/cascade-setup.sh" "$CASCADE_SETUP"
+  fi
+  if [[ -f "$SCRIPT_DIR/cascade/renew-geo.sh" ]]; then
+    install -o root -g root -m 0750 "$SCRIPT_DIR/cascade/renew-geo.sh" "$GEO_UPDATE"
+  fi
+}
+
+install_menu_binary() {
+  local source_file
+  source_file="$(readlink -f "$SCRIPT_PATH")"
+  if [[ "$source_file" != "$MENU_BIN" ]]; then
+    install -o root -g root -m 0750 "$source_file" "$MENU_BIN"
+  fi
+}
+
+build_vless_link() {
+  local name="$1" endpoint uuid sid spider_x state
+  state="$(cat "$STATE_FILE")"
+  endpoint="$(jq -r '.endpoint' <<< "$state")"
+  uuid="$(jq -er --arg n "$name" '.clients[] | select(.name == $n) | .uuid' <<< "$state")"
+  sid="$(jq -er --arg n "$name" '.clients[] | select(.name == $n) | .short_id' <<< "$state")"
+  spider_x="$(jq -er --arg n "$name" '.clients[] | select(.name == $n) | .spider_x' <<< "$state")"
+  [[ "$endpoint" == *:* ]] && endpoint="[$endpoint]"
+  spider_x="${spider_x#/}"
+  printf 'vless://%s@%s:443?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F%s&type=tcp&flow=xtls-rprx-vision#%s\n' \
+    "$uuid" "$endpoint" "$(jq -r '.server_name' <<< "$state")" \
+    "$(jq -r '.public_key' <<< "$state")" "$sid" "$spider_x" "$name"
+}
+
+list_clients() {
+  jq -r '.clients[] | "\(.name)\t\(.uuid)"' "$STATE_FILE" |
+    while IFS=$'\t' read -r name uuid; do
+      printf '%-24s %s\n' "$name" "$uuid"
+    done
+}
+
+show_client() {
+  local name="$1" link
+  if ! jq -e --arg n "$name" '.clients[] | select(.name == $n)' "$STATE_FILE" >/dev/null; then
+    warn "Клиент '$name' не найден."
+    return 1
+  fi
+  link="$(build_vless_link "$name")"
+  printf '\nКлиент: %s\nСсылка VLESS + REALITY:\n%s\n' "$name" "$link"
+  printf '\nQR-код:\n'
+  qrencode -t UTF8 "$link"
+}
+
+valid_client_name() { [[ "$1" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; }
+
+add_client() {
+  local name uuid sid spider_x candidate_config candidate_state
+  read -r -p "Имя клиента (латиница, цифры, . _ -): " name
+  valid_client_name "$name" || { warn "Недопустимое имя клиента."; return 1; }
+  jq -e --arg n "$name" '.clients[] | select(.name == $n)' "$STATE_FILE" >/dev/null && {
+    warn "Клиент с таким именем уже существует."
+    return 1
+  }
+  uuid="$("$XRAY_BIN" uuid)"
+  sid="$(openssl rand -hex 8)"
+  spider_x="/$(openssl rand -hex 6)"
+  candidate_config="$(new_temp_config)"
+  candidate_state="$(new_temp_state)"
+
+  jq --arg tag "$INBOUND_TAG" --arg uuid "$uuid" --arg name "$name" --arg sid "$sid" '
+    (.inbounds[] | select(.tag == $tag) | .settings.clients) += [{id:$uuid,email:$name,flow:"xtls-rprx-vision"}]
+    | (.inbounds[] | select(.tag == $tag) | .streamSettings.realitySettings.shortIds) += [$sid]
+  ' "$CONFIG" > "$candidate_config"
+  jq --arg name "$name" --arg uuid "$uuid" --arg sid "$sid" --arg spider_x "$spider_x" \
+    '.clients += [{name:$name,uuid:$uuid,short_id:$sid,spider_x:$spider_x}]' "$STATE_FILE" > "$candidate_state"
+
+  apply_config_and_state "$candidate_config" "$candidate_state"
+  show_client "$name"
+}
+
+delete_client() {
+  local name count candidate_config candidate_state
+  list_clients
+  read -r -p "Имя клиента для удаления (0 — отмена): " name
+  [[ "$name" == "0" ]] && return 0
+  valid_client_name "$name" || { warn "Недопустимое имя клиента."; return 1; }
+  jq -e --arg n "$name" '.clients[] | select(.name == $n)' "$STATE_FILE" >/dev/null \
+    || { warn "Клиент '$name' не найден."; return 1; }
+  count="$(jq '.clients | length' "$STATE_FILE")"
+  ((count > 1)) || { warn "Нельзя удалить последнего клиента. Сначала добавь другого."; return 1; }
+
+  candidate_config="$(new_temp_config)"
+  candidate_state="$(new_temp_state)"
+  jq --arg n "$name" '.clients |= map(select(.name != $n))' "$STATE_FILE" > "$candidate_state"
+  jq --arg tag "$INBOUND_TAG" --arg n "$name" --slurpfile st "$candidate_state" '
+    (.inbounds[] | select(.tag == $tag) | .settings.clients) |= map(select(.email != $n))
+    | (.inbounds[] | select(.tag == $tag) | .streamSettings.realitySettings.shortIds) = ($st[0].clients | map(.short_id))
+  ' "$CONFIG" > "$candidate_config"
+  apply_config_and_state "$candidate_config" "$candidate_state"
+  info "Клиент '$name' удалён."
+}
+
+show_status() {
+  printf '\nВерсия Xray: %s\n' "$("$XRAY_BIN" version 2>/dev/null | head -n 1)"
+  systemctl --no-pager --full status "$XRAY_SERVICE" || true
+  printf '\nПрослушивание TCP/443:\n'
+  ss -lntp 2>/dev/null | awk 'NR == 1 || $4 ~ /:443$/'
+  printf '\nREALITY target: %s\nSNI: %s\n' \
+    "$(jq -r '.target' "$STATE_FILE")" "$(jq -r '.server_name' "$STATE_FILE")"
+}
+
+run_cascade_setup() {
+  [[ -x "$CASCADE_SETUP" ]] || { warn "Модуль каскада не найден. Запусти установщик из полного каталога проекта."; return 1; }
+  bash "$CASCADE_SETUP" || warn "Настройка каскада завершилась с ошибкой."
+}
+
+run_geo_update() {
+  [[ -x "$GEO_UPDATE" ]] || { warn "Модуль обновления geo-файлов не найден."; return 1; }
+  bash "$GEO_UPDATE" || warn "Обновление geo-файлов завершилось с ошибкой."
+}
+
+menu_loop() {
+  local choice name
+  while true; do
+    printf '\n========== Xray VLESS + REALITY ==========\n'
+    printf 'Endpoint: %s | TCP/443 | SNI: %s\n' \
+      "$(jq -r '.endpoint' "$STATE_FILE")" "$(jq -r '.server_name' "$STATE_FILE")"
+    cat <<'MENU'
+1) Добавить клиента
+2) Показать клиентов
+3) Удалить клиента
+4) Показать ссылку и QR клиента
+5) Перезапустить Xray
+6) Статус Xray и параметры REALITY
+8) Настроить каскад через VLESS + REALITY
+9) Обновить RU geo-файлы
+0) Выход
+MENU
+    read -r -p "Выбери пункт: " choice
+    case "$choice" in
+      1) add_client || true ;;
+      2) list_clients ;;
+      3) delete_client || true ;;
+      4)
+        list_clients
+        read -r -p "Имя клиента: " name
+        show_client "$name" || true
+        ;;
+      5) systemctl restart "$XRAY_SERVICE" && info "Xray перезапущен." ;;
+      6) show_status ;;
+      8) run_cascade_setup || true ;;
+      9) run_geo_update || true ;;
+      0) exit 0 ;;
+      *) warn "Неизвестный пункт меню." ;;
+    esac
+  done
+}
+
+initial_install() {
+  local endpoint_input endpoint target sni uuid sid local_spider_x candidate_config candidate_state inbound
+  [[ ! -e "$STATE_FILE" ]] || die "Файл состояния уже существует, но не распознан. Ничего не меняю: $STATE_FILE"
+  if jq -e --arg tag "$INBOUND_TAG" '.inbounds[]? | select(.tag == $tag)' "$CONFIG" >/dev/null; then
+    die "В конфигурации уже есть inbound с tag=$INBOUND_TAG, но нет файла состояния. Разбери его вручную перед установкой."
+  fi
+  if jq -e '.inbounds[]? | select(.port == 443 or .port == "443")' "$CONFIG" >/dev/null; then
+    die "Порт 443 уже используется существующим inbound Xray. Существующая конфигурация не изменена."
+  fi
+  port_in_use 443 && die "TCP/443 уже занят другим процессом. Освободи порт или выбери другой порт вручную."
+
+  read -r -p "Адрес VPS для клиентских ссылок (IP или домен): " endpoint_input
+  endpoint="$(normalize_endpoint "$endpoint_input")" || die "Некорректный адрес VPS."
+
+  read -r -p "REALITY target (домен сайта с TLS 1.3 и HTTP/2, без :443): " target
+  target="$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')"
+  valid_dns_name "$target" || die "Укажи корректное доменное имя target."
+  getent ahosts "$target" >/dev/null 2>&1 || die "Target не разрешается в DNS: $target"
+
+  read -r -p "SNI для клиентов [$target]: " sni
+  sni="${sni:-$target}"
+  sni="$(printf '%s' "$sni" | tr '[:upper:]' '[:lower:]')"
+  valid_dns_name "$sni" || die "Некорректное SNI."
+
+  printf '\nВАЖНО: REALITY перенаправляет не прошедшие аутентификацию подключения на target.\n'
+  printf 'Не выбирай общий CDN/Cloudflare или чужой крупный shared-хостинг: это может превратить VPS в открытый TCP-форвардер.\n'
+  printf 'Предпочтителен HTTPS-сайт в том же ASN, что и VPS, с TLS 1.3 и HTTP/2.\n\n'
+  read -r -p "Подтверждаешь, что проверил target и осознаёшь риск fallback? [y/N] " answer
+  [[ "$answer" =~ ^[YyДд]$ ]] || die "Установка остановлена без изменения Xray."
+
+  generate_reality_keys
+  uuid="$("$XRAY_BIN" uuid)"
+  sid="$(openssl rand -hex 8)"
+  local_spider_x="/$(openssl rand -hex 6)"
+
+  inbound="$(jq -n \
+    --arg tag "$INBOUND_TAG" --arg uuid "$uuid" --arg name "main" \
+    --arg target "$target:443" --arg sni "$sni" \
+    --arg private "$REALITY_PRIVATE_KEY" --arg sid "$sid" \
+    '{tag:$tag,listen:"0.0.0.0",port:443,protocol:"vless",
+      settings:{clients:[{id:$uuid,email:$name,flow:"xtls-rprx-vision"}],decryption:"none"},
+      streamSettings:{network:"tcp",security:"reality",
+        realitySettings:{show:false,target:$target,serverNames:[$sni],privateKey:$private,shortIds:[$sid]}},sniffing:{enabled:true,destOverride:["http","tls","quic"],routeOnly:true}}')"
+
+  candidate_config="$(new_temp_config)"
+  candidate_state="$(new_temp_state)"
+  jq --argjson inbound "$inbound" '
+    .inbounds = ((.inbounds // []) + [$inbound])
+    | .outbounds = (if ((.outbounds // []) | length) == 0 then [{protocol:"freedom",tag:"direct"}] else .outbounds end)
+  ' "$CONFIG" > "$candidate_config"
+  jq -n --arg endpoint "$endpoint" --arg target "$target:443" \
+    --arg server_name "$sni" --arg public_key "$REALITY_PASSWORD" \
+    --arg uuid "$uuid" --arg sid "$sid" --arg spider_x "$local_spider_x" \
+    '{version:1,endpoint:$endpoint,target:$target,server_name:$server_name,
+      public_key:$public_key,clients:[{name:"main",uuid:$uuid,short_id:$sid,spider_x:$spider_x}]}' > "$candidate_state"
+
+  systemctl enable "$XRAY_SERVICE"
+  apply_config_and_state "$candidate_config" "$candidate_state"
+  install_menu_modules
+  install_menu_binary
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    ufw allow 443/tcp
+  else
+    info "UFW не активен или не установлен. Проверь внешний firewall VPS-провайдера: нужен TCP/443."
+  fi
+
+  info "Установка завершена. Первые данные подключения:"
+  show_client main
+  menu_loop
+}
+
+main() {
+  require_root "$@"
+  check_ubuntu
+  ensure_packages
+  install_xray_if_needed
+  ensure_layout
+
+  if [[ -s "$STATE_FILE" ]]; then
+    jq -e --arg tag "$INBOUND_TAG" '.version == 1 and (.clients | type == "array" and length > 0) and (.endpoint | type == "string") and any($config[0].inbounds[]?; .tag == $tag)' --slurpfile config "$CONFIG" "$STATE_FILE" >/dev/null 2>&1 \
+      || die "Файл состояния или соответствующий Xray inbound повреждён: $STATE_FILE"
+    install_menu_modules
+    install_menu_binary
+    menu_loop
+  else
+    initial_install
+  fi
+}
+
+main "$@"
