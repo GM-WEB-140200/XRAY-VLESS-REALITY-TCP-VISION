@@ -13,6 +13,7 @@ readonly MENU_BIN="/usr/local/bin/xray-reality-menu"
 readonly MODULE_DIR="/usr/local/lib/xray-reality-menu"
 readonly CASCADE_SETUP="$MODULE_DIR/cascade-setup.sh"
 readonly GEO_UPDATE="$MODULE_DIR/renew-geo.sh"
+readonly WARP_MENU="$MODULE_DIR/warp-menu.sh"
 readonly INBOUND_TAG="vless-reality-in"
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 readonly SCRIPT_PATH
@@ -219,6 +220,9 @@ install_menu_modules() {
   if [[ -f "$SCRIPT_DIR/cascade/renew-geo.sh" ]]; then
     install -o root -g root -m 0750 "$SCRIPT_DIR/cascade/renew-geo.sh" "$GEO_UPDATE"
   fi
+  if [[ -f "$SCRIPT_DIR/warp/warp-menu.sh" ]]; then
+    install -o root -g root -m 0750 "$SCRIPT_DIR/warp/warp-menu.sh" "$WARP_MENU"
+  fi
 }
 
 install_menu_binary() {
@@ -308,6 +312,7 @@ delete_client() {
     | (.inbounds[] | select(.tag == $tag) | .streamSettings.realitySettings.shortIds) = ($st[0].clients | map(.short_id))
   ' "$CONFIG" > "$candidate_config"
   apply_config_and_state "$candidate_config" "$candidate_state"
+  sync_warp_after_client_change
   info "Клиент '$name' удалён."
 }
 
@@ -330,6 +335,17 @@ run_geo_update() {
   bash "$GEO_UPDATE" || warn "Обновление geo-файлов завершилось с ошибкой."
 }
 
+run_warp_menu() {
+  [[ -x "$WARP_MENU" ]] || { warn "Модуль WARP не найден. Запусти обновлённый установщик из полного каталога проекта."; return 1; }
+  bash "$WARP_MENU" || warn "Управление WARP завершилось с ошибкой."
+}
+
+sync_warp_after_client_change() {
+  if [[ -x "$WARP_MENU" ]] && jq -e '.routing.rules[]? | select(.ruleTag == "xray-reality-menu-warp")' "$CONFIG" >/dev/null; then
+    bash "$WARP_MENU" --sync-only || warn "Не удалось синхронизировать WARP-правила после изменения списка клиентов."
+  fi
+}
+
 menu_loop() {
   local choice name
   while true; do
@@ -343,6 +359,7 @@ menu_loop() {
 4) Показать ссылку и QR клиента
 5) Перезапустить Xray
 6) Статус Xray и параметры REALITY
+7) WARP для отдельных клиентов
 8) Настроить каскад через VLESS + REALITY
 9) Обновить RU geo-файлы
 0) Выход
@@ -359,6 +376,7 @@ MENU
         ;;
       5) systemctl restart "$XRAY_SERVICE" && info "Xray перезапущен." ;;
       6) show_status ;;
+      7) run_warp_menu || true ;;
       8) run_cascade_setup || true ;;
       9) run_geo_update || true ;;
       0) exit 0 ;;
