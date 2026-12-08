@@ -14,8 +14,10 @@ readonly MODULE_DIR="/usr/local/lib/xray-reality-menu"
 readonly CASCADE_SETUP="$MODULE_DIR/cascade-setup.sh"
 readonly GEO_UPDATE="$MODULE_DIR/renew-geo.sh"
 readonly INBOUND_TAG="vless-reality-in"
-readonly SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
-readonly SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+readonly SCRIPT_PATH
+SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
+readonly SCRIPT_DIR
 
 info() { printf '\n[+] %s\n' "$*"; }
 warn() { printf '\n[!] %s\n' "$*" >&2; }
