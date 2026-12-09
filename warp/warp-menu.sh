@@ -14,6 +14,9 @@ readonly XRAY_SERVICE="xray"
 readonly INBOUND_TAG="vless-reality-in"
 readonly WARP_TAG="warp-out"
 readonly WARP_RULE_TAG="xray-reality-menu-warp"
+readonly WARP_WG_BIN="/usr/local/bin/warp-wg"
+readonly WARP_WG_DIR="$STATE_DIR/warp-wg"
+readonly WARP_WG_REG_FILE="$WARP_WG_DIR/reg.json"
 
 info() { printf '\n[+] %s\n' "$*"; }
 warn() { printf '\n[!] %s\n' "$*" >&2; }
@@ -34,7 +37,7 @@ ensure_files() {
   install -d -o root -g xray -m 0700 "$BACKUP_DIR"
 }
 
-new_temp_config() { mktemp "$(dirname "$CONFIG")/config.json.warp.XXXXXX"; }
+new_temp_config() { mktemp "$(dirname "$CONFIG")/config.warp.XXXXXX.json"; }
 new_temp_state() { mktemp "$STATE_DIR/state.json.warp.XXXXXX"; }
 validate_config() { "$XRAY_BIN" run -test -config "$1"; }
 
@@ -231,12 +234,15 @@ PY
 }
 
 profile_import() {
-  local profile_path profile_json outbound_json reserved_len reserved_input reserved_json
+  local profile_path="${1:-}" profile_json outbound_json reserved_len reserved_input reserved_json
   local candidate_config candidate_state confirm
+
+  if [[ -z "$profile_path" ]]; then
+    read -r -p "Путь к WireGuard-профилю WARP (.conf): " profile_path
+  fi
 
   profile_json="$(mktemp "$STATE_DIR/warp-profile.XXXXXX")"
   chmod 0600 "$profile_json"
-  read -r -p "Путь к WireGuard-профилю WARP (.conf): " profile_path
 
   [[ -f "$profile_path" && -r "$profile_path" ]] || {
     rm -f "$profile_json"
@@ -330,10 +336,143 @@ PY
   info "WARP outbound добавлен. Пока он не включён ни для одного клиента."
 }
 
+ensure_warp_wg() {
+  local goarch asset release_json asset_json expected_digest download_url actual_sha
+  local tmp_dir archive binary release_tag
+
+  if [[ -x "$WARP_WG_BIN" ]]; then
+    return 0
+  fi
+
+  case "$(uname -m)" in
+    x86_64|amd64) goarch="amd64" ;;
+    aarch64|arm64) goarch="arm64" ;;
+    *) die "Автоматическая регистрация WARP поддерживается на amd64 и arm64. Архитектура: $(uname -m)." ;;
+  esac
+
+  asset="warp-wg_linux_${goarch}.tar.gz"
+  tmp_dir="$(mktemp -d /tmp/warp-wg-install.XXXXXX)"
+  release_json="$tmp_dir/release.json"
+  archive="$tmp_dir/$asset"
+
+  info "Получаю метаданные последней версии warp-wg"
+  if ! curl --fail --location --show-error --retry 4 --retry-all-errors \
+    --connect-timeout 20 --max-time 120 \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/osamingo/warp-wg/releases/latest" -o "$release_json"; then
+    rm -rf "$tmp_dir"
+    die "Не удалось получить релиз warp-wg из GitHub API."
+  fi
+
+  release_tag="$(jq -er '.tag_name | strings | select(length > 0)' "$release_json" 2>/dev/null)" || {
+    rm -rf "$tmp_dir"
+    die "GitHub API не вернул версию warp-wg."
+  }
+  asset_json="$(jq -ce --arg name "$asset" '.assets[] | select(.name == $name)' "$release_json" 2>/dev/null)" || {
+    rm -rf "$tmp_dir"
+    die "В релизе $release_tag не найден архив $asset."
+  }
+  expected_digest="$(jq -r '.digest // empty' <<< "$asset_json")"
+  download_url="$(jq -r '.browser_download_url // empty' <<< "$asset_json")"
+  [[ "$expected_digest" =~ ^sha256:[0-9a-fA-F]{64}$ && "$download_url" == https://github.com/osamingo/warp-wg/releases/download/* ]] || {
+    rm -rf "$tmp_dir"
+    die "Релиз warp-wg не содержит корректный SHA-256 или официальный URL. Установка остановлена."
+  }
+
+  info "Скачиваю warp-wg $release_tag ($asset)"
+  if ! curl --fail --location --show-error --retry 4 --retry-all-errors --retry-delay 2 \
+    --connect-timeout 20 --max-time 180 --retry-max-time 120 \
+    -H "Cache-Control: no-cache" -o "$archive" "$download_url"; then
+    rm -rf "$tmp_dir"
+    die "Не удалось скачать архив warp-wg."
+  fi
+
+  actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
+  if [[ "$actual_sha" != "${expected_digest#sha256:}" ]]; then
+    rm -rf "$tmp_dir"
+    die "SHA-256 архива warp-wg не совпал с GitHub Release API. Файл удалён."
+  fi
+  info "SHA-256 архива warp-wg подтверждён."
+
+  if ! tar -tzf "$archive" >/dev/null 2>&1 || tar -tzf "$archive" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    rm -rf "$tmp_dir"
+    die "Архив warp-wg повреждён или содержит небезопасные пути."
+  fi
+  if ! tar -xzf "$archive" -C "$tmp_dir"; then
+    rm -rf "$tmp_dir"
+    die "Не удалось распаковать warp-wg."
+  fi
+
+  binary="$(find "$tmp_dir" -type f -name warp-wg -print -quit)"
+  if [[ -z "$binary" ]]; then
+    rm -rf "$tmp_dir"
+    die "В архиве warp-wg не найден исполняемый файл."
+  fi
+  chmod 0755 "$binary"
+  if ! "$binary" version >/dev/null 2>&1; then
+    rm -rf "$tmp_dir"
+    die "Бинарный файл warp-wg не запускается на этом сервере."
+  fi
+  install -o root -g root -m 0755 "$binary" "$WARP_WG_BIN"
+  rm -rf "$tmp_dir"
+  info "Установлен warp-wg: $("$WARP_WG_BIN" version 2>&1 | tail -n 1)"
+}
+
+auto_register_warp() {
+  local profile_path rc confirm_tos
+
+  ensure_warp_wg
+  install -d -o root -g root -m 0700 "$WARP_WG_DIR"
+
+  if [[ -s "$WARP_WG_REG_FILE" ]]; then
+    jq -e '(.registration_id | type == "string" and length > 0)
+      and (.api_token | type == "string" and length > 0)
+      and (.private_key | type == "string" and length > 0)' "$WARP_WG_REG_FILE" >/dev/null 2>&1 \
+      || die "Файл регистрации WARP повреждён: $WARP_WG_REG_FILE. Он не был изменён."
+    info "Найдена сохранённая регистрация Cloudflare WARP. Использую её повторно."
+  else
+    printf '\nБудет создана новая бесплатная регистрация Cloudflare WARP (без WARP+ и оплаты).\n'
+    printf 'Используется сторонний warp-wg, неофициальный клиент к undocumented Cloudflare API.\n'
+    printf 'Условия Cloudflare: https://www.cloudflare.com/application/terms/\n\n'
+    read -r -p "Принимаешь условия Cloudflare и создаёшь регистрацию? [y/N] " confirm_tos
+    [[ "$confirm_tos" =~ ^[YyДд]$ ]] || {
+      info "Регистрация WARP отменена."
+      return 0
+    }
+
+    info "Регистрирую бесплатное WARP-устройство в Cloudflare"
+    if ! "$WARP_WG_BIN" --config "$WARP_WG_REG_FILE" registration new --accept-tos; then
+      die "Cloudflare не завершил регистрацию WARP. Проверь доступ к api.cloudflareclient.com и повтори попытку."
+    fi
+    chmod 0600 "$WARP_WG_REG_FILE"
+    chown root:root "$WARP_WG_REG_FILE"
+  fi
+
+  profile_path="$(mktemp "$STATE_DIR/warp-generated.XXXXXX.conf")"
+  chmod 0600 "$profile_path"
+  info "Получаю WireGuard-профиль и Reserved bytes из регистрации Cloudflare"
+  if ! "$WARP_WG_BIN" --config "$WARP_WG_REG_FILE" profile --reserved --mtu 1280 > "$profile_path"; then
+    rm -f "$profile_path"
+    die "Не удалось получить WARP WireGuard-профиль через Cloudflare API."
+  fi
+  if ! grep -Eq '^[[:space:]]*Reserved[[:space:]]*=[[:space:]]*[0-9]+,[[:space:]]*[0-9]+,[[:space:]]*[0-9]+' "$profile_path"; then
+    rm -f "$profile_path"
+    die "warp-wg не вернул три Reserved bytes. Профиль не будет применён."
+  fi
+
+  if profile_import "$profile_path"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  rm -f "$profile_path"
+  return "$rc"
+}
+
 set_client_warp() {
   local enabled="$1" name candidate_config candidate_state
   jq -e --arg tag "$WARP_TAG" '.outbounds[]? | select(.tag == $tag and .protocol == "wireguard")' "$CONFIG" >/dev/null \
-    || { warn "Сначала импортируй WARP WireGuard-профиль."; return 1; }
+    || { warn "Сначала создай WARP-регистрацию автоматически (пункт 1) или импортируй профиль (пункт 2)."; return 1; }
 
   list_clients
   read -r -p "Имя клиента: " name
@@ -382,18 +521,20 @@ menu_loop() {
   while true; do
     printf '\n========== WARP для отдельных клиентов ==========\n'
     cat <<'MENU'
-1) Импортировать / заменить WARP WireGuard-профиль
-2) Включить WARP для клиента
-3) Выключить WARP для клиента
-4) Показать статус WARP
+1) Автоматически зарегистрировать бесплатный WARP и создать профиль
+2) Импортировать существующий WireGuard-профиль (.conf)
+3) Включить WARP для клиента
+4) Выключить WARP для клиента
+5) Показать статус WARP
 0) Назад
 MENU
     read -r -p "Выбери пункт: " choice
     case "$choice" in
-      1) profile_import || true ;;
-      2) set_client_warp true || true ;;
-      3) set_client_warp false || true ;;
-      4) show_warp_status ;;
+      1) auto_register_warp || true ;;
+      2) profile_import || true ;;
+      3) set_client_warp true || true ;;
+      4) set_client_warp false || true ;;
+      5) show_warp_status ;;
       0) return 0 ;;
       *) warn "Неизвестный пункт меню." ;;
     esac
