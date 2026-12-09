@@ -340,9 +340,10 @@ ensure_warp_wg() {
   local goarch asset release_json asset_json expected_digest download_url actual_sha
   local tmp_dir archive binary release_tag
 
-  if [[ -x "$WARP_WG_BIN" ]]; then
+  if [[ -x "$WARP_WG_BIN" ]] && "$WARP_WG_BIN" version >/dev/null 2>&1; then
     return 0
   fi
+  rm -f "$WARP_WG_BIN"
 
   case "$(uname -m)" in
     x86_64|amd64) goarch="amd64" ;;
