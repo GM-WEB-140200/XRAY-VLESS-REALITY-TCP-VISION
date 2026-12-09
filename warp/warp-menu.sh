@@ -419,7 +419,7 @@ ensure_warp_wg() {
 }
 
 auto_register_warp() {
-  local profile_path rc confirm_tos
+  local profile_path rc confirm_tos enable_now
 
   ensure_warp_wg
   install -d -o root -g root -m 0700 "$WARP_WG_DIR"
@@ -466,6 +466,13 @@ auto_register_warp() {
     rc=$?
   fi
   rm -f "$profile_path"
+
+  if [[ "$rc" -eq 0 ]]; then
+    read -r -p "Включить WARP сейчас для выбранного клиента? [y/N] " enable_now
+    if [[ "$enable_now" =~ ^[YyДд]$ ]]; then
+      set_client_warp true || rc=$?
+    fi
+  fi
   return "$rc"
 }
 
