@@ -92,7 +92,17 @@ sync_warp_rules() {
   temp="$(new_temp_config)"
   jq --arg inbound "$INBOUND_TAG" --arg outbound "$WARP_TAG" \
     --arg rule "$WARP_RULE_TAG" --argjson users "$users" '
-      .routing = (.routing // {})
+      .outbounds = (
+        (.outbounds // [])
+        | map(
+            if .tag == $outbound and .protocol == "wireguard" then
+              .streamSettings = (.streamSettings // {})
+              | .streamSettings.sockopt = (.streamSettings.sockopt // {})
+              | .streamSettings.sockopt.domainStrategy = "ForceIPv4"
+            else . end
+          )
+      )
+      | .routing = (.routing // {})
       | .routing.rules = (
           (if ($users | length) > 0 then
             [{type:"field",inboundTag:[$inbound],user:$users,outboundTag:$outbound,ruleTag:$rule}]
