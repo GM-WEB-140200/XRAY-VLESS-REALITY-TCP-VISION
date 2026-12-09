@@ -122,7 +122,7 @@ sudo /usr/local/bin/xray-reality-menu
 
 Приватный WireGuard-ключ хранится в Xray-конфигурации и в защищённом registration-файле; временный профиль создаётся с правами 0600 и удаляется после импорта. Не отправляй `reg.json`, исходный `.conf`, private key или `config.json` посторонним.
 
-WARP работает через исходящий WireGuard/UDP. Проверь, что дата-центр VPS разрешает исходящий UDP к адресу и порту WARP endpoint (часто UDP/2408); входящий UDP на VPS для этой схемы не требуется. WARP здесь не заменяет REALITY и не изменяет маскировку входящего TCP/443.
+WARP работает через исходящий WireGuard/UDP. Для внешнего DNS-имени WireGuard endpoint скрипт задаёт `streamSettings.sockopt.domainStrategy: "ForceIPv4"`: это не позволяет Xray выбрать IPv6-адрес endpoint на VPS без рабочего IPv6-маршрута. Проверь, что дата-центр VPS разрешает исходящий UDP к адресу и порту WARP endpoint (часто UDP/2408); входящий UDP на VPS для этой схемы не требуется. WARP здесь не заменяет REALITY и не изменяет маскировку входящего TCP/443.
 
 ## Где хранятся данные
 
