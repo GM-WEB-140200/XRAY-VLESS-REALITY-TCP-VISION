@@ -61,38 +61,95 @@ port_in_use() {
 }
 
 install_xray_if_needed() {
-  local config_existed="no" default_backup
+  local config_existed="no" default_backup installer release_json archive machine asset release_tag asset_json expected_digest download_url actual_sha attempt installed="no"
   [[ ! -s "$CONFIG" ]] || config_existed="yes"
   if [[ -x "$XRAY_BIN" ]] && systemctl list-unit-files "${XRAY_SERVICE}.service" --no-legend 2>/dev/null | grep -q "^${XRAY_SERVICE}.service"; then
     info "Найдена существующая установка Xray: $("$XRAY_BIN" version 2>/dev/null | head -n 1)"
     return 0
   fi
 
-  info "Скачиваю официальный установщик Xray"
-  local installer
+  case "$(uname -m)" in
+    i386|i686) machine="32" ;;
+    amd64|x86_64) machine="64" ;;
+    armv5tel|armv5tejl) machine="arm32-v5" ;;
+    armv6l) machine="arm32-v6" ;;
+    armv7|armv7l|armv8l) machine="arm32-v7a" ;;
+    armv8|aarch64) machine="arm64-v8a" ;;
+    loongarch64) machine="loong64" ;;
+    mips) machine="mips32" ;;
+    mipsle) machine="mips32le" ;;
+    mips64)
+      if lscpu | grep -q "Little Endian"; then machine="mips64le"; else machine="mips64"; fi
+      ;;
+    mips64le) machine="mips64le" ;;
+    ppc64) machine="ppc64" ;;
+    ppc64le) machine="ppc64le" ;;
+    riscv64) machine="riscv64" ;;
+    s390x) machine="s390x" ;;
+    *) die "Архитектура не поддерживается официальным установщиком Xray: $(uname -m)." ;;
+  esac
+
+  info "Получаю официальный SHA-256 из GitHub Release API"
+  release_json="$(mktemp /tmp/xray-release.XXXXXX.json)"
+  archive="$(mktemp /tmp/xray-archive.XXXXXX.zip)"
   installer="$(mktemp /tmp/xray-install.XXXXXX.sh)"
+
   curl --fail --location --show-error --retry 4 --retry-all-errors \
-    --connect-timeout 20 --max-time 300 \
-    "https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh" \
-    -o "$installer" || { rm -f "$installer"; die "Не удалось скачать официальный установщик Xray."; }
-  local attempt=1 installed="no"
-  while ((attempt <= 3)); do
-    if bash "$installer" install; then
-      installed="yes"
-      break
+    --connect-timeout 20 --max-time 120 \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/XTLS/Xray-core/releases/latest" -o "$release_json" \
+    || { rm -f "$release_json" "$archive" "$installer"; die "Не удалось получить метаданные официального релиза Xray из GitHub API."; }
+
+  release_tag="$(jq -er '.tag_name | strings | select(length > 0)' "$release_json" 2>/dev/null)" \
+    || { rm -f "$release_json" "$archive" "$installer"; die "GitHub API не вернул тег последнего релиза Xray."; }
+  asset="Xray-linux-${machine}.zip"
+  asset_json="$(jq -ce --arg name "$asset" '.assets[] | select(.name == $name)' "$release_json" 2>/dev/null)" \
+    || { rm -f "$release_json" "$archive" "$installer"; die "В релизе $release_tag не найден архив $asset."; }
+  expected_digest="$(jq -r '.digest // empty' <<< "$asset_json")"
+  download_url="$(jq -r '.browser_download_url // empty' <<< "$asset_json")"
+  [[ "$expected_digest" =~ ^sha256:[0-9a-fA-F]{64}$ && "$download_url" == https://github.com/XTLS/Xray-core/releases/download/* ]] \
+    || { rm -f "$release_json" "$archive" "$installer"; die "GitHub API не предоставил корректный SHA-256 или официальный URL для $asset. Установка остановлена."; }
+
+  info "Загружаю Xray $release_tag ($asset)"
+  local download_ok="no"
+  for attempt in 1 2 3; do
+    rm -f "$archive"
+    if curl --fail --location --show-error --retry 2 --retry-all-errors --retry-delay 2 \
+      --connect-timeout 20 --max-time 180 --retry-max-time 120 \
+      -H "Cache-Control: no-cache" -o "$archive" "$download_url"; then
+      actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
+      if [[ "$actual_sha" == "${expected_digest#sha256:}" ]]; then
+        download_ok="yes"
+        break
+      fi
+      warn "SHA-256 архива не совпал с GitHub API (попытка $attempt/3). Файл удалён."
+    else
+      warn "Не удалось скачать архив Xray (попытка $attempt/3)."
     fi
-    if ((attempt < 3)); then
-      warn "Официальный установщик Xray завершился с ошибкой (попытка $attempt/3). Повторяю загрузку с проверкой целостности..."
-      sleep "$((attempt * 5))"
-    fi
-    ((attempt += 1))
+    sleep "$((attempt * 3))"
   done
-  rm -f "$installer"
-  [[ "$installed" == "yes" ]] || die "Официальный установщик Xray завершился с ошибкой после 3 попыток."
+
+  if [[ "$download_ok" != "yes" ]]; then
+    rm -f "$release_json" "$archive" "$installer"
+    die "Не удалось получить и проверить официальный архив Xray. Проверка целостности не отключалась."
+  fi
+  info "SHA-256 архива подтверждён через GitHub Release API."
+
+  info "Скачиваю официальный установщик Xray"
+  curl --fail --location --show-error --retry 4 --retry-all-errors \
+    --connect-timeout 20 --max-time 120 \
+    "https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh" \
+    -o "$installer" || { rm -f "$release_json" "$archive" "$installer"; die "Не удалось скачать официальный установщик Xray."; }
+
+  if bash "$installer" install --local "$archive"; then
+    installed="yes"
+  fi
+  rm -f "$release_json" "$archive" "$installer"
+  [[ "$installed" == "yes" ]] || die "Официальный установщик Xray не смог установить проверенный локальный архив."
   [[ -x "$XRAY_BIN" ]] || die "Xray не найден после установки."
   if [[ "$config_existed" == "no" && -s "$CONFIG" ]]; then
     install -d -o root -g root -m 0700 "$BACKUP_DIR"
-    default_backup="$BACKUP_DIR/config.json.generated-by-xray-install.$(date -u +%Y%m%dT%H%M%SZ).$$"
+    default_backup="$BACKUP_DIR/config.json.generated-by-xray-install.$(date -u +%Y%m%dT%H%M%SZ).$"
     cp -a "$CONFIG" "$default_backup"
     rm -f "$CONFIG"
     info "Стандартный пример конфига Xray сохранён отдельно: $default_backup"
