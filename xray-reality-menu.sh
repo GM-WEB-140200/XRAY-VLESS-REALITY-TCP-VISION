@@ -49,6 +49,8 @@ ensure_packages() {
   command -v qrencode >/dev/null 2>&1 || missing+=(qrencode)
   command -v python3 >/dev/null 2>&1 || missing+=(python3)
   command -v timeout >/dev/null 2>&1 || missing+=(coreutils)
+  command -v sha256sum >/dev/null 2>&1 || missing+=(coreutils)
+  command -v tar >/dev/null 2>&1 || missing+=(tar)
   if ((${#missing[@]})); then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
