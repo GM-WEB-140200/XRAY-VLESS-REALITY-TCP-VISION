@@ -75,11 +75,20 @@ install_xray_if_needed() {
     --connect-timeout 20 --max-time 300 \
     "https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh" \
     -o "$installer" || { rm -f "$installer"; die "Не удалось скачать официальный установщик Xray."; }
-  if ! bash "$installer" install; then
-    rm -f "$installer"
-    die "Официальный установщик Xray завершился с ошибкой."
-  fi
+  local attempt=1 installed="no"
+  while ((attempt <= 3)); do
+    if bash "$installer" install; then
+      installed="yes"
+      break
+    fi
+    if ((attempt < 3)); then
+      warn "Официальный установщик Xray завершился с ошибкой (попытка $attempt/3). Повторяю загрузку с проверкой целостности..."
+      sleep "$((attempt * 5))"
+    fi
+    ((attempt += 1))
+  done
   rm -f "$installer"
+  [[ "$installed" == "yes" ]] || die "Официальный установщик Xray завершился с ошибкой после 3 попыток."
   [[ -x "$XRAY_BIN" ]] || die "Xray не найден после установки."
   if [[ "$config_existed" == "no" && -s "$CONFIG" ]]; then
     install -d -o root -g root -m 0700 "$BACKUP_DIR"
