@@ -221,7 +221,7 @@ generate_reality_keys() {
     || die "Не удалось распознать вывод xray x25519. Обнови Xray и повтори установку."
 }
 
-new_temp_config() { mktemp "$(dirname "$CONFIG")/config.json.tmp.XXXXXX"; }
+new_temp_config() { mktemp "$(dirname "$CONFIG")/config.tmp.XXXXXX.json"; }
 new_temp_state() { mktemp "$STATE_DIR/state.json.tmp.XXXXXX"; }
 
 validate_xray_config() {
