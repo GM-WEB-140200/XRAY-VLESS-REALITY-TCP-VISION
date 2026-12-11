@@ -209,31 +209,58 @@ PY
 
 # --- REALITY camouflage helpers ---
 
+# Supported fingerprint identifiers are the exact lowercase keys of the
+# PresetFingerprints, ModernFingerprints and OtherFingerprints maps in
+# Xray-core transport/internet/tls/tls.go (GetFingerprint does an exact
+# lookup; the JSON config layer lowercases the value before lookup).
+# "unsafe" is excluded: its map value is nil, so REALITY rejects it.
 valid_fingerprint() {
   case "$1" in
-    chrome|firefox|safari|ios|android|edge|360|qq|random|randomized) return 0 ;;
-    Hello[A-Za-z0-9_]*) return 0 ;;
+    # PresetFingerprints
+    chrome|firefox|safari|ios|android|edge|360|qq|random|randomized|randomizednoalpn) return 0 ;;
+    # ModernFingerprints (MLKEM-guaranteed, see fingerprint_is_mlkem_guaranteed)
+    hellofirefox_148|hellochrome_131|hellochrome_133|hellochrome_155|hellosafari_26_3) return 0 ;;
+    # OtherFingerprints
+    hellogolang|hellorandomized|hellorandomizedalpn|hellorandomizednoalpn) return 0 ;;
+    hellofirefox_auto|hellofirefox_55|hellofirefox_56|hellofirefox_63|hellofirefox_65) return 0 ;;
+    hellofirefox_99|hellofirefox_102|hellofirefox_105|hellofirefox_120) return 0 ;;
+    hellochrome_auto|hellochrome_58|hellochrome_62|hellochrome_70|hellochrome_72) return 0 ;;
+    hellochrome_83|hellochrome_87|hellochrome_96|hellochrome_100|hellochrome_102) return 0 ;;
+    hellochrome_106_shuffle|hellochrome_120|hellochrome_100_psk|hellochrome_112_psk_shuf) return 0 ;;
+    hellochrome_114_padding_psk_shuf|hellochrome_115_pq|hellochrome_115_pq_psk|hellochrome_120_pq) return 0 ;;
+    helloios_auto|helloios_11_1|helloios_12_1|helloios_13|helloios_14) return 0 ;;
+    helloandroid_11_okhttp|helloedge_85|helloedge_106|helloedge_auto) return 0 ;;
+    hellosafari_16_0|hellosafari_auto|hello360_auto|hello360_7_5|hello360_11_0) return 0 ;;
+    helloqq_auto|helloqq_11_1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+fingerprint_is_mlkem_guaranteed() {
+  # ModernFingerprints in Xray-core all carry X25519MLKEM768 before the
+  # optional X25519 key share, which REALITY servers since v26.9.9 require;
+  # "random" is picked from ModernFingerprints at Xray startup. Everything
+  # else (including the firefox/chrome presets) is not guaranteed by source.
+  case "$1" in
+    hellofirefox_148|hellochrome_131|hellochrome_133|hellochrome_155|hellosafari_26_3|random) return 0 ;;
     *) return 1 ;;
   esac
 }
 
 normalize_fingerprint() {
-  # uTLS variable names (HelloChrome_120 etc.) are case-sensitive; known aliases are not.
-  if [[ "$1" == Hello* ]]; then
-    printf '%s' "$1"
-  else
-    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
-  fi
+  # Xray canonical identifiers are lowercase (e.g. HelloChrome_120 in uTLS
+  # naming is "hellochrome_120" as an Xray fingerprint key).
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
 
 prompt_fingerprint() {
   local fp_input fp
   printf 'Fingerprint клиента — профиль TLS ClientHello в клиентской ссылке.\n' >&2
-  printf 'firefox — значение по умолчанию (проверено в реальной связке), chrome/safari/ios/android/edge — отдельные варианты под устройство клиента, random — случайный браузерный профиль при каждом запуске клиента.\n' >&2
+  printf 'firefox — по умолчанию (проверено в реальной связке). Гарантированно MLKEM-совместимые: hellofirefox_148, hellochrome_131, hellochrome_133, hellochrome_155, hellosafari_26_3, random (выбирает modern-профиль при старте Xray). Остальные точные ключи Xray (chrome, safari, ios, android, edge, hellochrome_120, hellofirefox_120 и т.п.) — экспериментальные варианты без гарантии MLKEM.\n' >&2
   read -r -p "Fingerprint [firefox]: " fp_input
   fp="$(normalize_fingerprint "${fp_input:-firefox}")"
   if ! valid_fingerprint "$fp"; then
-    warn "Неподдерживаемый fingerprint: ${fp_input:-firefox} (firefox, chrome, safari, ios, android, edge, 360, qq, random, randomized или Hello* из uTLS)."
+    warn "Неподдерживаемый fingerprint: ${fp_input:-firefox}. Нужен точный нижнерегистровый ключ Xray из Preset/Modern/OtherFingerprints (произвольные Hello* отклоняются), например firefox, hellofirefox_148 или hellochrome_120."
     return 1
   fi
   printf '%s' "$fp"
@@ -259,12 +286,15 @@ check_target() {
   local target="$1" sni="$2"
   TARGET_HARD_FAIL="no"
   TARGET_CDN_HINT="no"
-  local probe cert_file protocol alpn sans sans_flat issuer enddate covered days_left
-  local ip_list rtt_ms server_header hints_text random_note
-  local end_raw end_epoch now_epoch san_entry san_name san_suffix san_head
+  local probe cert_file chain_file verify_file ping_file protocol alpn sans sans_flat issuer enddate startdate covered days_left
+  local ip_list rtt_ms server_header hints_text random_note verify_ok verify_detail
+  local end_raw end_epoch start_raw start_epoch now_epoch san_entry san_name san_suffix san_head not_yet_valid="no"
   local -a san_entries=()
   probe="$(mktemp)"
   cert_file="$(mktemp)"
+  chain_file="$(mktemp)"
+  verify_file="$(mktemp)"
+  ping_file="$(mktemp)"
 
   info "Проверка REALITY target: $target (SNI: $sni)"
 
@@ -272,16 +302,18 @@ check_target() {
       </dev/null >"$probe" 2>/dev/null || [[ ! -s "$probe" ]]; then
     warn "Не удалось выполнить TLS-рукопожатие с target (тайм-аут или отказ соединения)."
     TARGET_HARD_FAIL="yes"
-    rm -f "$probe" "$cert_file"
+    rm -f "$probe" "$cert_file" "$chain_file" "$verify_file" "$ping_file"
     return 0
   fi
 
   awk '/-----BEGIN CERTIFICATE-----/{flag=1} flag {print} flag && /-----END CERTIFICATE-----/{exit}' \
     "$probe" > "$cert_file"
+  awk '/-----BEGIN CERTIFICATE-----/{flag=1} flag {print} /-----END CERTIFICATE-----/{flag=0}' \
+    "$probe" > "$chain_file"
   if [[ ! -s "$cert_file" ]]; then
     warn "target не отдал сертификат."
     TARGET_HARD_FAIL="yes"
-    rm -f "$probe" "$cert_file"
+    rm -f "$probe" "$cert_file" "$chain_file" "$verify_file" "$ping_file"
     return 0
   fi
 
@@ -295,6 +327,18 @@ check_target() {
   sans_flat="$(printf '%s' "$sans" | tr '\n\r' '  ' | sed 's/[[:space:]][[:space:]]*/ /g')"
   issuer="$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null || true)"
   enddate="$(openssl x509 -in "$cert_file" -noout -enddate 2>/dev/null || true)"
+  startdate="$(openssl x509 -in "$cert_file" -noout -startdate 2>/dev/null || true)"
+
+  # Trust-chain + hostname verification of the presented leaf against the
+  # system trust store, using the chain the server sent as untrusted input.
+  if openssl verify -verify_hostname "$sni" -untrusted "$chain_file" "$cert_file" \
+      >"$verify_file" 2>&1; then
+    verify_ok="yes"
+    verify_detail="$(tr '\n' ' ' < "$verify_file" | sed 's/[[:space:]][[:space:]]*/ /g')"
+  else
+    verify_ok="no"
+    verify_detail="$(tr '\n' ' ' < "$verify_file" | sed 's/[[:space:]][[:space:]]*/ /g')"
+  fi
 
   covered="no"
   local IFS=','
@@ -322,9 +366,14 @@ check_target() {
 
   days_left="unknown"
   end_raw="${enddate#notAfter=}"
+  start_raw="${startdate#notBefore=}"
   end_epoch="$(date -d "$end_raw" +%s 2>/dev/null || true)"
+  start_epoch="$(date -d "$start_raw" +%s 2>/dev/null || true)"
+  now_epoch="$(date +%s)"
+  if [[ "$start_epoch" =~ ^[0-9]+$ ]] && ((now_epoch < start_epoch)); then
+    not_yet_valid="yes"
+  fi
   if [[ "$end_epoch" =~ ^[0-9]+$ ]]; then
-    now_epoch="$(date +%s)"
     if ((end_epoch < now_epoch)); then
       days_left=-1
     else
@@ -349,9 +398,29 @@ check_target() {
   printf '  ALPN:    %s (желателен h2)\n' "${alpn:-нет}"
   printf '  SAN:     %s\n' "${sans_flat:-не найден}"
   printf '  SAN покрывает SNI: %s; срок сертификата истекает через %s дн.\n' "$covered" "$days_left"
+  printf '  Срок действия сертификата: с %s до %s\n' \
+    "$(printf '%s' "$start_raw" | sed 's/[[:space:]][[:space:]]*/ /g')" \
+    "$(printf '%s' "$end_raw" | sed 's/[[:space:]][[:space:]]*/ /g')"
+  printf '  Проверка цепочки и hostname (openssl verify -verify_hostname): %s\n' "$verify_ok"
+  [[ "$verify_ok" == "yes" ]] || printf '    %s\n' "$verify_detail"
   printf '  Issuer:  %s\n' "${issuer#issuer=}"
   [[ -n "$rtt_ms" ]] && printf '  TCP connect: %s мс\n' "$rtt_ms"
   [[ -n "$server_header" ]] && printf '  %s\n' "$server_header"
+
+  printf '  Диагностика xray tls ping (PQ key exchange, только информация):\n'
+  if [[ -x "${XRAY_BIN:-}" ]]; then
+    timeout 20 "$XRAY_BIN" tls ping "$target" >"$ping_file" 2>&1 || true
+    if grep -q -E 'Handshake|TLS Version|Post-Quantum' "$ping_file"; then
+      grep -E 'Handshake succeeded|Handshake failure|TLS Version:|Post-Quantum' "$ping_file" | sed 's/\t/ /g; s/^/    /' || true
+      if grep -q 'Post-Quantum.*false' "$ping_file"; then
+        printf '    Примечание: target не предложил X25519MLKEM768 в tls ping; это не ошибка само по себе (возможен обычный X25519).\n'
+      fi
+    else
+      printf '    нет полезного вывода от xray tls ping\n'
+    fi
+  else
+    printf '    xray недоступен — диагностика пропущена\n'
+  fi
 
   if [[ "$protocol" != "TLSv1.3" ]]; then
     warn "target не договорился по TLS 1.3 (получено: ${protocol:-пусто}). REALITY требует TLS 1.3."
@@ -359,6 +428,14 @@ check_target() {
   fi
   if [[ "$covered" != "yes" ]]; then
     warn "Сертификат target не покрывает SNI '$sni' — клиент увидит чужой сертификат. SNI должен входить в SAN сертификата target."
+    TARGET_HARD_FAIL="yes"
+  fi
+  if [[ "$verify_ok" != "yes" ]]; then
+    warn "openssl verify не подтвердил цепочку доверия сертификата или соответствие hostname SNI '$sni' (подробности выше). Сертификат с непроверенной цепочкой для REALITY target не подходит."
+    TARGET_HARD_FAIL="yes"
+  fi
+  if [[ "$not_yet_valid" == "yes" ]]; then
+    warn "Сертификат target ещё не вступил в силу (notBefore в будущем)."
     TARGET_HARD_FAIL="yes"
   fi
   if [[ "$days_left" =~ ^-?[0-9]+$ ]]; then
@@ -376,35 +453,38 @@ check_target() {
     warn "TCP connect до target занимает $rtt_ms мс — target далеко от VPS. Предпочтителен сайт в том же регионе/ASN."
   fi
   if [[ "$TARGET_CDN_HINT" == "yes" ]]; then
-    random_note="target похож на CDN (issuer/Server заголовок). Сайт за CDN обычно обслуживает много клиентов — риск открытого форвардера выше, а его IP anycast."
+    # Heuristic only: issuer/Server strings are hints, not a reliable CDN detection.
+    random_note="возможные признаки CDN по issuer/Server заголовку. Это эвристика, а не достоверное определение CDN: такие строки могут встречаться и без CDN, а CDN может их не показывать."
     warn "$random_note"
-    printf 'Если всё же используешь его — можно включить рандомизированное ограничение fallback-трафика на следующем шаге.\n'
+    printf 'Если target всё же обслуживает много клиентов через общий фронт — можно включить рандомизированное ограничение fallback-трафика на следующем шаге.\n'
   fi
 
-  rm -f "$probe" "$cert_file"
+  rm -f "$probe" "$cert_file" "$chain_file" "$verify_file" "$ping_file"
   return 0
 }
 
 make_fallback_limit() {
   # $1 = optional homepage size when known. Prints a randomized limitFallback* JSON object.
-  local size="$1" mib=$((1024 * 1024)) after_min after_max after bytes burst cap
-  if [[ "$size" =~ ^[0-9]+$ ]] && ((size > 0)); then
+  local size="$1" mib=$((1024 * 1024)) after_min after_max after bytes burst
+  # Content-Length comes from the target server: only trust short digit
+  # strings, so absurd values from a hostile/broken origin cannot overflow
+  # bash signed 64-bit arithmetic when multiplied below.
+  if [[ "$size" =~ ^[0-9]+$ ]] && (( ${#size} <= 15 && size > 0 )); then
+    # Clamp the base into [1 MiB, 16 MiB] and widen to [base, 2*base], so the
+    # threshold always spans a real range (at least 1 MiB wide) instead of
+    # collapsing to a single deterministic value at the 32 MiB cap.
     after_min="$size"
-    # A redirect/empty homepage must not shrink the threshold to a conspicuous few hundred bytes.
     if ((after_min < mib)); then after_min="$mib"; fi
-    cap=$((32 * mib))
-    if ((after_min > cap)); then after_min="$cap"; fi
-    after_max=$((size * 3))
-    if ((after_max < after_min)); then after_max=$((after_min * 3)); fi
-    if ((after_max > cap)); then after_max="$cap"; fi
-    if ((after_max < after_min)); then after_max="$after_min"; fi
+    if ((after_min > 16 * mib)); then after_min=$((16 * mib)); fi
+    after_max=$((after_min * 2))
   else
     after_min=$((5 * mib))
     after_max=$((15 * mib))
   fi
   after="$(random_between "$after_min" "$after_max")"
   bytes="$(random_between $((256 * 1024)) $((2 * mib)))"
-  burst="$(random_between "$bytes" $((5 * mib)))"
+  # burstBytesPerSec must be strictly greater than bytesPerSec.
+  burst="$(random_between $((bytes + 1)) $((5 * mib)))"
   jq -cn --argjson after "$after" --argjson bytes "$bytes" --argjson burst "$burst" \
     '{afterBytes:$after,bytesPerSec:$bytes,burstBytesPerSec:$burst}'
 }
@@ -419,13 +499,14 @@ generate_fallback_limits() {
 }
 
 check_camouflage() {
-  local target_full target_host sni direct_fp local_fp probe protocol alpn fallback_status direct_status
+  local target_full target_host sni direct_fp direct_fp2 local_fp probe protocol alpn
+  local direct_status local_status direct_body local_body direct_hash local_hash direct_size local_size verdict
   local fails=0 warns=0
   target_full="$(jq -r '.target' "$STATE_FILE")"
   target_host="${target_full%:443}"
   sni="$(jq -r '.server_name' "$STATE_FILE")"
   info "Проверка маскировки REALITY: локальная проба на 127.0.0.1:443 (SNI: $sni, target: $target_host)"
-  printf 'Подключение без REALITY-авторизации должно получить сертификат и сайт target.\n'
+  printf 'Подключение без REALITY-авторизации должно получить тот же ответ, что и прямое подключение с теми же SNI/Host (%s).\n' "$sni"
 
   direct_fp="$(leaf_cert_fingerprint "${target_host}:443" "$sni")"
   local_fp="$(leaf_cert_fingerprint "127.0.0.1:443" "$sni")"
@@ -433,9 +514,24 @@ check_camouflage() {
   printf '  Сертификат через VPS:443:     %s\n' "${local_fp:-не получен}"
   if [[ -n "$direct_fp" && "$direct_fp" == "$local_fp" ]]; then
     printf '  [OK] Сертификат совпадает с target.\n'
-  else
-    warn "Сертификат через VPS не совпадает с сертификатом target — маскировка REALITY не работает."
+  elif [[ -z "$local_fp" ]]; then
+    warn "Сертификат через VPS не получен — fallback на собственном 127.0.0.1:443 не отдаёт TLS."
     fails=$((fails + 1))
+  elif [[ -z "$direct_fp" ]]; then
+    warn "Сертификат напрямую у target не получен, сравнить не с чем; через VPS сертификат получен."
+    warns=$((warns + 1))
+  else
+    # A differing leaf is not by itself proof of a broken REALITY setup:
+    # rotation, load balancing or a CDN front can serve several valid
+    # certificates. Re-probe the target directly for extra evidence and let
+    # the HTTP comparison below decide whether fallback is equivalent.
+    direct_fp2="$(leaf_cert_fingerprint "${target_host}:443" "$sni")"
+    if [[ -n "$direct_fp2" && "$direct_fp2" != "$direct_fp" ]]; then
+      warn "Сертификат target меняется между прямыми подключениями (ротация/балансировка/CDN): расхождение с VPS само по себе не означает неисправность REALITY."
+    else
+      warn "Сертификат через VPS отличается от прямого при стабильном прямом; возможна другая backend/vhost-ветка при балансировке. Решающим будет HTTP-сравнение ниже."
+    fi
+    warns=$((warns + 1))
   fi
 
   probe="$(mktemp)"
@@ -458,14 +554,53 @@ check_camouflage() {
   fi
   rm -f "$probe"
 
-  fallback_status="$(curl -k -s -o /dev/null -w '%{http_code}' --max-time 10 \
+  # Same SNI and same HTTP Host on both sides: the direct probe uses $sni
+  # as the URL host, the local probe pins $sni to 127.0.0.1 via --resolve.
+  direct_body="$(mktemp)"
+  local_body="$(mktemp)"
+  direct_status="$(curl -k -s --max-time 10 --max-filesize 10485760 -o "$direct_body" -w '%{http_code}' \
+    "https://${sni}/" 2>/dev/null || true)"
+  local_status="$(curl -k -s --max-time 10 --max-filesize 10485760 -o "$local_body" -w '%{http_code}' \
     --resolve "${sni}:443:127.0.0.1" "https://${sni}/" 2>/dev/null || true)"
-  direct_status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://${target_host}/" 2>/dev/null || true)"
-  printf '  Fallback (без авторизации): HTTP %s через VPS, HTTP %s напрямую у target\n' \
-    "${fallback_status:-ошибка}" "${direct_status:-ошибка}"
-  if [[ -z "$fallback_status" || "$fallback_status" == "000" ]]; then
+  direct_hash="$(sha256sum "$direct_body" 2>/dev/null | awk '{print $1}')"
+  local_hash="$(sha256sum "$local_body" 2>/dev/null | awk '{print $1}')"
+  direct_size="$(stat -c %s "$direct_body" 2>/dev/null || printf '0')"
+  local_size="$(stat -c %s "$local_body" 2>/dev/null || printf '0')"
+  printf '  HTTP напрямую (SNI/Host=%s): %s (тело %s байт, sha256 %s)\n' \
+    "$sni" "${direct_status:-ошибка}" "$direct_size" "${direct_hash:-нет}"
+  printf '  HTTP через VPS fallback:     %s (тело %s байт, sha256 %s)\n' \
+    "${local_status:-ошибка}" "$local_size" "${local_hash:-нет}"
+  rm -f "$direct_body" "$local_body"
+
+  if [[ -z "$local_status" || "$local_status" == "000" ]]; then
     warn "Fallback через VPS не ответил — внешний наблюдатель увидит ошибку вместо сайта target."
     fails=$((fails + 1))
+  elif [[ "$local_status" != "$direct_status" ]]; then
+    case "$local_status" in
+      403|404|5??)
+        warn "Fallback вернул HTTP $local_status, а target напрямую — HTTP ${direct_status:-ошибка}: fallback не эквивалентен target, успешной проверкой это не считается."
+        fails=$((fails + 1))
+        ;;
+      *)
+        warn "Статусы различаются (HTTP $direct_status напрямую и HTTP $local_status через VPS); возможны redirect/geo/балансировка, но эквивалентность не подтверждена."
+        warns=$((warns + 1))
+        ;;
+    esac
+  else
+    case "$local_status" in
+      403|404|5??)
+        warn "Оба ответа HTTP $local_status: fallback совпадает с target, но сам target отдаёт ошибку — это не успешный сайт, проверь target, SNI и Host."
+        warns=$((warns + 1))
+        ;;
+      *)
+        if [[ -n "$direct_hash" && "$direct_hash" == "$local_hash" ]]; then
+          printf '  [OK] HTTP-статус и тело fallback совпадают с прямым ответом target.\n'
+        else
+          warn "HTTP-статус совпал ($local_status), но тела ответов различаются (динамика страницы или балансировка); эквивалентность частичная."
+          warns=$((warns + 1))
+        fi
+        ;;
+    esac
   fi
 
   if jq -e '.fallback_limited == true' "$STATE_FILE" >/dev/null 2>&1; then
@@ -474,11 +609,23 @@ check_camouflage() {
     printf '  Ограничение fallback-трафика (limitFallback*): выключено.\n'
   fi
 
-  printf '\nИтог проверки: ошибок %s, предупреждений %s.\n' "$fails" "$warns"
   if ((fails > 0)); then
+    verdict="FAIL"
+  elif ((warns > 0)); then
+    verdict="WARNING"
+  else
+    verdict="PASS"
+  fi
+  printf '\nИтог проверки: %s (ошибок %s, предупреждений %s).\n' "$verdict" "$fails" "$warns"
+  if [[ "$verdict" == "FAIL" ]]; then
+    warn "Маскировка REALITY не подтверждена: снаружи виден не эквивалентный target ответ."
     return 1
   fi
-  info "Маскировка REALITY работает: снаружи виден сертификат и сайт target."
+  if [[ "$verdict" == "WARNING" ]]; then
+    warn "Проверка завершена с предупреждениями: REALITY может работать, но полное совпадение с target не подтверждено (см. выше)."
+    return 0
+  fi
+  info "Маскировка REALITY работает: снаружи виден эквивалентный target."
   return 0
 }
 
@@ -584,7 +731,9 @@ build_vless_link() {
   sid="$(jq -er --arg n "$name" '.clients[] | select(.name == $n) | .short_id' <<< "$state")"
   spider_x="$(jq -er --arg n "$name" '.clients[] | select(.name == $n) | .spider_x' <<< "$state")"
   # Clients created before per-client fingerprints existed have no field: keep their old links unchanged.
+  # Stored values are canonicalized to Xray lowercase keys first (HelloChrome_120 -> hellochrome_120).
   fingerprint="$(jq -r --arg n "$name" '.clients[] | select(.name == $n) | .fingerprint // "firefox"' <<< "$state")"
+  fingerprint="$(normalize_fingerprint "$fingerprint")"
   valid_fingerprint "$fingerprint" || fingerprint="firefox"
   [[ "$endpoint" == *:* ]] && endpoint="[$endpoint]"
   spider_x="${spider_x#/}"
@@ -594,8 +743,11 @@ build_vless_link() {
 }
 
 list_clients() {
+  local name uuid fingerprint
   jq -r '.clients[] | "\(.name)\t\(.uuid)\t\(.fingerprint // "firefox")"' "$STATE_FILE" |
     while IFS=$'\t' read -r name uuid fingerprint; do
+      fingerprint="$(normalize_fingerprint "$fingerprint")"
+      valid_fingerprint "$fingerprint" || fingerprint="firefox"
       printf '%-24s %-38s %s\n' "$name" "$uuid" "$fingerprint"
     done
 }
@@ -774,7 +926,7 @@ initial_install() {
   fingerprint="$(prompt_fingerprint)" || die "Некорректный fingerprint."
 
   if [[ "$TARGET_CDN_HINT" == "yes" ]]; then
-    warn "target похож на CDN: без ограничения fallback-трафика VPS может стать бесплатным прокси/форвардером для чужих соединений на target."
+    warn "По issuer/Server есть лишь возможные признаки CDN (не достоверное определение). Если target действительно общий CDN/фронт, без ограничения fallback-трафика VPS может стать бесплатным прокси/форвардером для чужих соединений на target."
   fi
   printf 'Ограничение fallback-трафика замедляет только не прошедшие REALITY-авторизацию соединения после заданного объёма.\n'
   printf 'Значения генерируются случайно под размер главной страницы target; учти, что само по себе наличие лимита — слабая особенность, поэтому по умолчанию оно выключено.\n'
