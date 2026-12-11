@@ -207,6 +207,281 @@ print(value.rstrip(".").lower())
 PY
 }
 
+# --- REALITY camouflage helpers ---
+
+valid_fingerprint() {
+  case "$1" in
+    chrome|firefox|safari|ios|android|edge|360|qq|random|randomized) return 0 ;;
+    Hello[A-Za-z0-9_]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+normalize_fingerprint() {
+  # uTLS variable names (HelloChrome_120 etc.) are case-sensitive; known aliases are not.
+  if [[ "$1" == Hello* ]]; then
+    printf '%s' "$1"
+  else
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+  fi
+}
+
+prompt_fingerprint() {
+  local fp_input fp
+  printf 'Fingerprint клиента — профиль TLS ClientHello в клиентской ссылке.\n' >&2
+  printf 'firefox — значение по умолчанию (проверено в реальной связке), chrome/safari/ios/android/edge — отдельные варианты под устройство клиента, random — случайный браузерный профиль при каждом запуске клиента.\n' >&2
+  read -r -p "Fingerprint [firefox]: " fp_input
+  fp="$(normalize_fingerprint "${fp_input:-firefox}")"
+  if ! valid_fingerprint "$fp"; then
+    warn "Неподдерживаемый fingerprint: ${fp_input:-firefox} (firefox, chrome, safari, ios, android, edge, 360, qq, random, randomized или Hello* из uTLS)."
+    return 1
+  fi
+  printf '%s' "$fp"
+}
+
+random_between() {
+  local min="$1" max="$2" span value
+  span=$((max - min + 1))
+  value="$(openssl rand -hex 4)"
+  printf '%s' $((min + (16#$value % span)))
+}
+
+leaf_cert_fingerprint() {
+  # $1 = host:port, $2 = servername. Prints SHA256 fingerprint of the leaf cert, or empty.
+  local connect_host="$1" server_name="$2" fp
+  fp="$(printf '' | timeout 15 openssl s_client -connect "$connect_host" -servername "$server_name" -showcerts 2>/dev/null \
+        | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true)"
+  printf '%s' "${fp##*=}"
+}
+
+check_target() {
+  # $1 = target host, $2 = SNI. Prints a report and sets TARGET_HARD_FAIL / TARGET_CDN_HINT.
+  local target="$1" sni="$2"
+  TARGET_HARD_FAIL="no"
+  TARGET_CDN_HINT="no"
+  local probe cert_file protocol alpn sans sans_flat issuer enddate covered days_left
+  local ip_list rtt_ms server_header hints_text random_note
+  local end_raw end_epoch now_epoch san_entry san_name san_suffix san_head
+  local -a san_entries=()
+  probe="$(mktemp)"
+  cert_file="$(mktemp)"
+
+  info "Проверка REALITY target: $target (SNI: $sni)"
+
+  if ! timeout 20 openssl s_client -connect "${target}:443" -servername "$sni" -alpn h2 -showcerts \
+      </dev/null >"$probe" 2>/dev/null || [[ ! -s "$probe" ]]; then
+    warn "Не удалось выполнить TLS-рукопожатие с target (тайм-аут или отказ соединения)."
+    TARGET_HARD_FAIL="yes"
+    rm -f "$probe" "$cert_file"
+    return 0
+  fi
+
+  awk '/-----BEGIN CERTIFICATE-----/{flag=1} flag {print} flag && /-----END CERTIFICATE-----/{exit}' \
+    "$probe" > "$cert_file"
+  if [[ ! -s "$cert_file" ]]; then
+    warn "target не отдал сертификат."
+    TARGET_HARD_FAIL="yes"
+    rm -f "$probe" "$cert_file"
+    return 0
+  fi
+
+  protocol="$(grep -m1 -E '^[[:space:]]*Protocol[[:space:]]*:' "$probe" | awk -F: '{print $2}' | tr -d ' \r' || true)"
+  alpn="$(grep -m1 'ALPN protocol:' "$probe" | awk -F: '{print $2}' | tr -d ' \r' || true)"
+  sans="$(openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null || true)"
+  if [[ -z "$sans" ]]; then
+    sans="$(openssl x509 -in "$cert_file" -noout -text 2>/dev/null \
+      | awk '/Subject Alternative Name/{getline; print; exit}' || true)"
+  fi
+  sans_flat="$(printf '%s' "$sans" | tr '\n\r' '  ' | sed 's/[[:space:]][[:space:]]*/ /g')"
+  issuer="$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null || true)"
+  enddate="$(openssl x509 -in "$cert_file" -noout -enddate 2>/dev/null || true)"
+
+  covered="no"
+  local IFS=','
+  read -ra san_entries <<< "$sans_flat"
+  unset IFS
+  for san_entry in "${san_entries[@]}"; do
+    # Entries look like "DNS:example.com", "DNS:*.example.com" or "IP Address:1.2.3.4".
+    [[ "$san_entry" == *:* ]] || continue
+    san_name="$(printf '%s' "${san_entry##*:}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+    if [[ "$san_name" == "$sni" ]]; then
+      covered="yes"
+      break
+    fi
+    if [[ "$san_name" == \*\.* ]]; then
+      san_suffix="${san_name#\*.}"
+      if [[ "$sni" == *".$san_suffix" ]]; then
+        san_head="${sni%".$san_suffix"}"
+        if [[ -n "$san_head" && "$san_head" != *.* ]]; then
+          covered="yes"
+          break
+        fi
+      fi
+    fi
+  done
+
+  days_left="unknown"
+  end_raw="${enddate#notAfter=}"
+  end_epoch="$(date -d "$end_raw" +%s 2>/dev/null || true)"
+  if [[ "$end_epoch" =~ ^[0-9]+$ ]]; then
+    now_epoch="$(date +%s)"
+    if ((end_epoch < now_epoch)); then
+      days_left=-1
+    else
+      days_left=$(((end_epoch - now_epoch) / 86400))
+    fi
+  fi
+
+  ip_list="$(getent ahosts "$target" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd ',' - || true)"
+  rtt_ms="$(curl -o /dev/null -s --max-time 10 -w '%{time_connect}\n' "https://${target}/" 2>/dev/null || true)"
+  if [[ -n "$rtt_ms" ]]; then
+    rtt_ms="$(awk -v t="$rtt_ms" 'BEGIN{printf "%d", t*1000}')"
+  fi
+  server_header="$(curl -sI --max-time 10 "https://${target}/" 2>/dev/null | tr -d '\r' | grep -i -m1 '^server:' || true)"
+
+  hints_text="$(printf '%s %s' "$issuer" "$server_header" | tr '[:upper:]' '[:lower:]')"
+  case "$hints_text" in
+    *cloudflare*|*akamai*|*fastly*|*cloudfront*|*imperva*|*incapsula*) TARGET_CDN_HINT="yes" ;;
+  esac
+
+  printf '  DNS/IP:  %s\n' "${ip_list:-не разрешился}"
+  printf '  TLS:     %s (нужен TLSv1.3)\n' "${protocol:-не определён}"
+  printf '  ALPN:    %s (желателен h2)\n' "${alpn:-нет}"
+  printf '  SAN:     %s\n' "${sans_flat:-не найден}"
+  printf '  SAN покрывает SNI: %s; срок сертификата истекает через %s дн.\n' "$covered" "$days_left"
+  printf '  Issuer:  %s\n' "${issuer#issuer=}"
+  [[ -n "$rtt_ms" ]] && printf '  TCP connect: %s мс\n' "$rtt_ms"
+  [[ -n "$server_header" ]] && printf '  %s\n' "$server_header"
+
+  if [[ "$protocol" != "TLSv1.3" ]]; then
+    warn "target не договорился по TLS 1.3 (получено: ${protocol:-пусто}). REALITY требует TLS 1.3."
+    TARGET_HARD_FAIL="yes"
+  fi
+  if [[ "$covered" != "yes" ]]; then
+    warn "Сертификат target не покрывает SNI '$sni' — клиент увидит чужой сертификат. SNI должен входить в SAN сертификата target."
+    TARGET_HARD_FAIL="yes"
+  fi
+  if [[ "$days_left" =~ ^-?[0-9]+$ ]]; then
+    if ((days_left < 0)); then
+      warn "Сертификат target уже истёк."
+      TARGET_HARD_FAIL="yes"
+    elif ((days_left < 30)); then
+      warn "Срок сертификата target истекает через $days_left дн. — скоро понадобится замена target/SNI."
+    fi
+  fi
+  if [[ "$alpn" != "h2" ]]; then
+    warn "target не выбрал ALPN h2 (получено: ${alpn:-нет}). Трафик будет выглядеть менее похоже на обычный браузерный HTTPS."
+  fi
+  if [[ "$rtt_ms" =~ ^[0-9]+$ ]] && ((rtt_ms > 150)); then
+    warn "TCP connect до target занимает $rtt_ms мс — target далеко от VPS. Предпочтителен сайт в том же регионе/ASN."
+  fi
+  if [[ "$TARGET_CDN_HINT" == "yes" ]]; then
+    random_note="target похож на CDN (issuer/Server заголовок). Сайт за CDN обычно обслуживает много клиентов — риск открытого форвардера выше, а его IP anycast."
+    warn "$random_note"
+    printf 'Если всё же используешь его — можно включить рандомизированное ограничение fallback-трафика на следующем шаге.\n'
+  fi
+
+  rm -f "$probe" "$cert_file"
+  return 0
+}
+
+make_fallback_limit() {
+  # $1 = optional homepage size when known. Prints a randomized limitFallback* JSON object.
+  local size="$1" mib=$((1024 * 1024)) after_min after_max after bytes burst cap
+  if [[ "$size" =~ ^[0-9]+$ ]] && ((size > 0)); then
+    after_min="$size"
+    # A redirect/empty homepage must not shrink the threshold to a conspicuous few hundred bytes.
+    if ((after_min < mib)); then after_min="$mib"; fi
+    cap=$((32 * mib))
+    if ((after_min > cap)); then after_min="$cap"; fi
+    after_max=$((size * 3))
+    if ((after_max < after_min)); then after_max=$((after_min * 3)); fi
+    if ((after_max > cap)); then after_max="$cap"; fi
+    if ((after_max < after_min)); then after_max="$after_min"; fi
+  else
+    after_min=$((5 * mib))
+    after_max=$((15 * mib))
+  fi
+  after="$(random_between "$after_min" "$after_max")"
+  bytes="$(random_between $((256 * 1024)) $((2 * mib)))"
+  burst="$(random_between "$bytes" $((5 * mib)))"
+  jq -cn --argjson after "$after" --argjson bytes "$bytes" --argjson burst "$burst" \
+    '{afterBytes:$after,bytesPerSec:$bytes,burstBytesPerSec:$burst}'
+}
+
+generate_fallback_limits() {
+  # $1 = target host. Sets FALLBACK_UPLOAD_JSON / FALLBACK_DOWNLOAD_JSON to randomized values.
+  local target="$1" size
+  size="$(curl -sI --max-time 10 "https://${target}/" 2>/dev/null | tr -d '\r' \
+    | tr '[:upper:]' '[:lower:]' | awk -F: '$1 == "content-length:" {v=$2; gsub(/[[:space:]]/, "", v); print v; exit}' || true)"
+  FALLBACK_UPLOAD_JSON="$(make_fallback_limit "$size")"
+  FALLBACK_DOWNLOAD_JSON="$(make_fallback_limit "$size")"
+}
+
+check_camouflage() {
+  local target_full target_host sni direct_fp local_fp probe protocol alpn fallback_status direct_status
+  local fails=0 warns=0
+  target_full="$(jq -r '.target' "$STATE_FILE")"
+  target_host="${target_full%:443}"
+  sni="$(jq -r '.server_name' "$STATE_FILE")"
+  info "Проверка маскировки REALITY: локальная проба на 127.0.0.1:443 (SNI: $sni, target: $target_host)"
+  printf 'Подключение без REALITY-авторизации должно получить сертификат и сайт target.\n'
+
+  direct_fp="$(leaf_cert_fingerprint "${target_host}:443" "$sni")"
+  local_fp="$(leaf_cert_fingerprint "127.0.0.1:443" "$sni")"
+  printf '  Сертификат напрямую у target: %s\n' "${direct_fp:-не получен}"
+  printf '  Сертификат через VPS:443:     %s\n' "${local_fp:-не получен}"
+  if [[ -n "$direct_fp" && "$direct_fp" == "$local_fp" ]]; then
+    printf '  [OK] Сертификат совпадает с target.\n'
+  else
+    warn "Сертификат через VPS не совпадает с сертификатом target — маскировка REALITY не работает."
+    fails=$((fails + 1))
+  fi
+
+  probe="$(mktemp)"
+  if timeout 15 openssl s_client -connect "127.0.0.1:443" -servername "$sni" -alpn h2 -showcerts \
+      </dev/null >"$probe" 2>/dev/null; then
+    protocol="$(grep -m1 -E '^[[:space:]]*Protocol[[:space:]]*:' "$probe" | awk -F: '{print $2}' | tr -d ' \r' || true)"
+    alpn="$(grep -m1 'ALPN protocol:' "$probe" | awk -F: '{print $2}' | tr -d ' \r' || true)"
+    printf '  Через VPS: TLS %s, ALPN %s\n' "${protocol:-не определён}" "${alpn:-нет}"
+    if [[ "$protocol" != "TLSv1.3" ]]; then
+      warn "Через VPS не negotiated TLS 1.3."
+      fails=$((fails + 1))
+    fi
+    if [[ "$alpn" != "h2" ]]; then
+      warn "Через VPS не выбран ALPN h2."
+      warns=$((warns + 1))
+    fi
+  else
+    warn "Не удалось выполнить TLS-рукопожатие с собственным 127.0.0.1:443."
+    fails=$((fails + 1))
+  fi
+  rm -f "$probe"
+
+  fallback_status="$(curl -k -s -o /dev/null -w '%{http_code}' --max-time 10 \
+    --resolve "${sni}:443:127.0.0.1" "https://${sni}/" 2>/dev/null || true)"
+  direct_status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://${target_host}/" 2>/dev/null || true)"
+  printf '  Fallback (без авторизации): HTTP %s через VPS, HTTP %s напрямую у target\n' \
+    "${fallback_status:-ошибка}" "${direct_status:-ошибка}"
+  if [[ -z "$fallback_status" || "$fallback_status" == "000" ]]; then
+    warn "Fallback через VPS не ответил — внешний наблюдатель увидит ошибку вместо сайта target."
+    fails=$((fails + 1))
+  fi
+
+  if jq -e '.fallback_limited == true' "$STATE_FILE" >/dev/null 2>&1; then
+    printf '  Ограничение fallback-трафика (limitFallback*): включено.\n'
+  else
+    printf '  Ограничение fallback-трафика (limitFallback*): выключено.\n'
+  fi
+
+  printf '\nИтог проверки: ошибок %s, предупреждений %s.\n' "$fails" "$warns"
+  if ((fails > 0)); then
+    return 1
+  fi
+  info "Маскировка REALITY работает: снаружи виден сертификат и сайт target."
+  return 0
+}
+
 generate_reality_keys() {
   local output derived
   output="$("$XRAY_BIN" x25519 2>&1)" || die "Команда xray x25519 завершилась ошибкой."
@@ -302,23 +577,26 @@ install_menu_binary() {
 }
 
 build_vless_link() {
-  local name="$1" endpoint uuid sid spider_x state
+  local name="$1" endpoint uuid sid spider_x fingerprint state
   state="$(cat "$STATE_FILE")"
   endpoint="$(jq -r '.endpoint' <<< "$state")"
   uuid="$(jq -er --arg n "$name" '.clients[] | select(.name == $n) | .uuid' <<< "$state")"
   sid="$(jq -er --arg n "$name" '.clients[] | select(.name == $n) | .short_id' <<< "$state")"
   spider_x="$(jq -er --arg n "$name" '.clients[] | select(.name == $n) | .spider_x' <<< "$state")"
+  # Clients created before per-client fingerprints existed have no field: keep their old links unchanged.
+  fingerprint="$(jq -r --arg n "$name" '.clients[] | select(.name == $n) | .fingerprint // "firefox"' <<< "$state")"
+  valid_fingerprint "$fingerprint" || fingerprint="firefox"
   [[ "$endpoint" == *:* ]] && endpoint="[$endpoint]"
   spider_x="${spider_x#/}"
-  printf 'vless://%s@%s:443?encryption=none&security=reality&sni=%s&fp=firefox&pbk=%s&sid=%s&spx=%%2F%s&type=tcp&flow=xtls-rprx-vision#%s\n' \
-    "$uuid" "$endpoint" "$(jq -r '.server_name' <<< "$state")" \
+  printf 'vless://%s@%s:443?encryption=none&security=reality&sni=%s&fp=%s&alpn=h2,http/1.1&pbk=%s&sid=%s&spx=%%2F%s&type=tcp&flow=xtls-rprx-vision#%s\n' \
+    "$uuid" "$endpoint" "$(jq -r '.server_name' <<< "$state")" "$fingerprint" \
     "$(jq -r '.public_key' <<< "$state")" "$sid" "$spider_x" "$name"
 }
 
 list_clients() {
-  jq -r '.clients[] | "\(.name)\t\(.uuid)"' "$STATE_FILE" |
-    while IFS=$'\t' read -r name uuid; do
-      printf '%-24s %s\n' "$name" "$uuid"
+  jq -r '.clients[] | "\(.name)\t\(.uuid)\t\(.fingerprint // "firefox")"' "$STATE_FILE" |
+    while IFS=$'\t' read -r name uuid fingerprint; do
+      printf '%-24s %-38s %s\n' "$name" "$uuid" "$fingerprint"
     done
 }
 
@@ -337,13 +615,14 @@ show_client() {
 valid_client_name() { [[ "$1" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; }
 
 add_client() {
-  local name uuid sid spider_x candidate_config candidate_state
+  local name uuid sid spider_x fingerprint candidate_config candidate_state
   read -r -p "Имя клиента (латиница, цифры, . _ -): " name
   valid_client_name "$name" || { warn "Недопустимое имя клиента."; return 1; }
   jq -e --arg n "$name" '.clients[] | select(.name == $n)' "$STATE_FILE" >/dev/null && {
     warn "Клиент с таким именем уже существует."
     return 1
   }
+  fingerprint="$(prompt_fingerprint)" || return 1
   uuid="$("$XRAY_BIN" uuid)"
   sid="$(openssl rand -hex 8)"
   spider_x="/$(openssl rand -hex 6)"
@@ -354,8 +633,8 @@ add_client() {
     (.inbounds[] | select(.tag == $tag) | .settings.clients) += [{id:$uuid,email:$name,flow:"xtls-rprx-vision"}]
     | (.inbounds[] | select(.tag == $tag) | .streamSettings.realitySettings.shortIds) += [$sid]
   ' "$CONFIG" > "$candidate_config"
-  jq --arg name "$name" --arg uuid "$uuid" --arg sid "$sid" --arg spider_x "$spider_x" \
-    '.clients += [{name:$name,uuid:$uuid,short_id:$sid,spider_x:$spider_x}]' "$STATE_FILE" > "$candidate_state"
+  jq --arg name "$name" --arg uuid "$uuid" --arg sid "$sid" --arg spider_x "$spider_x" --arg fingerprint "$fingerprint" \
+    '.clients += [{name:$name,uuid:$uuid,short_id:$sid,spider_x:$spider_x,fingerprint:$fingerprint}]' "$STATE_FILE" > "$candidate_state"
 
   apply_config_and_state "$candidate_config" "$candidate_state"
   show_client "$name"
@@ -391,6 +670,11 @@ show_status() {
   ss -lntp 2>/dev/null | awk 'NR == 1 || $4 ~ /:443$/'
   printf '\nREALITY target: %s\nSNI: %s\n' \
     "$(jq -r '.target' "$STATE_FILE")" "$(jq -r '.server_name' "$STATE_FILE")"
+  if jq -e '.fallback_limited == true' "$STATE_FILE" >/dev/null 2>&1; then
+    printf 'Ограничение fallback-трафика: включено (limitFallbackUpload/Download)\n'
+  else
+    printf 'Ограничение fallback-трафика: выключено\n'
+  fi
 }
 
 run_cascade_setup() {
@@ -430,6 +714,7 @@ menu_loop() {
 7) WARP для отдельных клиентов
 8) Настроить каскад через VLESS + REALITY
 9) Обновить RU geo-файлы
+10) Проверка маскировки REALITY
 0) Выход
 MENU
     read -r -p "Выбери пункт: " choice
@@ -447,6 +732,7 @@ MENU
       7) run_warp_menu || true ;;
       8) run_cascade_setup || true ;;
       9) run_geo_update || true ;;
+      10) check_camouflage || true ;;
       0) exit 0 ;;
       *) warn "Неизвестный пункт меню." ;;
     esac
@@ -455,6 +741,7 @@ MENU
 
 initial_install() {
   local endpoint_input endpoint target sni uuid sid local_spider_x candidate_config candidate_state inbound
+  local fingerprint fallback_enabled="no" fallback_limited_json="false" answer fb_answer
   [[ ! -e "$STATE_FILE" ]] || die "Файл состояния уже существует, но не распознан. Ничего не меняю: $STATE_FILE"
   if jq -e --arg tag "$INBOUND_TAG" '.inbounds[]? | select(.tag == $tag)' "$CONFIG" >/dev/null; then
     die "В конфигурации уже есть inbound с tag=$INBOUND_TAG, но нет файла состояния. Разбери его вручную перед установкой."
@@ -477,6 +764,28 @@ initial_install() {
   sni="$(printf '%s' "$sni" | tr '[:upper:]' '[:lower:]')"
   valid_dns_name "$sni" || die "Некорректное SNI."
 
+  check_target "$target" "$sni"
+  if [[ "$TARGET_HARD_FAIL" == "yes" ]]; then
+    warn "Проверка target показала жёсткие ошибки (см. выше). С таким target маскировка REALITY почти наверняка не будет работать."
+    read -r -p "Всё равно продолжить установку с этим target? [y/N] " answer
+    [[ "$answer" =~ ^[YyДд]$ ]] || die "Установка остановлена без изменения Xray."
+  fi
+
+  fingerprint="$(prompt_fingerprint)" || die "Некорректный fingerprint."
+
+  if [[ "$TARGET_CDN_HINT" == "yes" ]]; then
+    warn "target похож на CDN: без ограничения fallback-трафика VPS может стать бесплатным прокси/форвардером для чужих соединений на target."
+  fi
+  printf 'Ограничение fallback-трафика замедляет только не прошедшие REALITY-авторизацию соединения после заданного объёма.\n'
+  printf 'Значения генерируются случайно под размер главной страницы target; учти, что само по себе наличие лимита — слабая особенность, поэтому по умолчанию оно выключено.\n'
+  read -r -p "Включить рандомизированное ограничение fallback-трафика (limitFallbackUpload/Download)? [y/N] " fb_answer
+  if [[ "$fb_answer" =~ ^[YyДд]$ ]]; then
+    fallback_enabled="yes"
+    fallback_limited_json="true"
+    generate_fallback_limits "$target"
+    info "Случайные значения limitFallback сгенерированы (upload: $FALLBACK_UPLOAD_JSON; download: $FALLBACK_DOWNLOAD_JSON)."
+  fi
+
   printf '\nВАЖНО: REALITY перенаправляет не прошедшие аутентификацию подключения на target.\n'
   printf 'Не выбирай общий CDN/Cloudflare или чужой крупный shared-хостинг: это может превратить VPS в открытый TCP-форвардер.\n'
   printf 'Предпочтителен HTTPS-сайт в том же ASN, что и VPS, с TLS 1.3 и HTTP/2.\n\n'
@@ -497,6 +806,12 @@ initial_install() {
       streamSettings:{network:"tcp",security:"reality",
         realitySettings:{show:false,target:$target,serverNames:[$sni],privateKey:$private,shortIds:[$sid]}},sniffing:{enabled:true,destOverride:["http","tls","quic"],routeOnly:true}}')"
 
+  if [[ "$fallback_enabled" == "yes" ]]; then
+    inbound="$(jq --argjson up "$FALLBACK_UPLOAD_JSON" --argjson down "$FALLBACK_DOWNLOAD_JSON" \
+      '.streamSettings.realitySettings.limitFallbackUpload = $up
+       | .streamSettings.realitySettings.limitFallbackDownload = $down' <<< "$inbound")"
+  fi
+
   candidate_config="$(new_temp_config)"
   candidate_state="$(new_temp_state)"
   jq --argjson inbound "$inbound" '
@@ -506,8 +821,10 @@ initial_install() {
   jq -n --arg endpoint "$endpoint" --arg target "$target:443" \
     --arg server_name "$sni" --arg public_key "$REALITY_PASSWORD" \
     --arg uuid "$uuid" --arg sid "$sid" --arg spider_x "$local_spider_x" \
+    --arg fingerprint "$fingerprint" --argjson fallback_limited "$fallback_limited_json" \
     '{version:1,endpoint:$endpoint,target:$target,server_name:$server_name,
-      public_key:$public_key,clients:[{name:"main",uuid:$uuid,short_id:$sid,spider_x:$spider_x}]}' > "$candidate_state"
+      public_key:$public_key,fallback_limited:$fallback_limited,
+      clients:[{name:"main",uuid:$uuid,short_id:$sid,spider_x:$spider_x,fingerprint:$fingerprint}]}' > "$candidate_state"
 
   systemctl enable "$XRAY_SERVICE"
   apply_config_and_state "$candidate_config" "$candidate_state"
