@@ -287,7 +287,7 @@ check_target() {
   TARGET_HARD_FAIL="no"
   TARGET_CDN_HINT="no"
   local probe cert_file chain_file verify_file ping_file protocol alpn sans sans_flat issuer enddate startdate covered days_left
-  local ip_list rtt_ms server_header hints_text random_note verify_ok verify_detail
+  local ip_list ping_ip rtt_ms server_header hints_text random_note verify_ok verify_detail tls_ping_ok="no"
   local end_raw end_epoch start_raw start_epoch now_epoch san_entry san_name san_suffix san_head not_yet_valid="no"
   local -a san_entries=()
   probe="$(mktemp)"
@@ -382,11 +382,17 @@ check_target() {
   fi
 
   ip_list="$(getent ahosts "$target" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd ',' - || true)"
-  rtt_ms="$(curl -o /dev/null -s --max-time 10 -w '%{time_connect}\n' "https://${target}/" 2>/dev/null || true)"
+  ping_ip="$(getent ahosts "$target" 2>/dev/null | awk 'NR == 1 {print $1; exit}' || true)"
+  # Physical connection goes to the target (--connect-to), while TLS SNI and
+  # HTTP Host remain the configured SNI — same alignment as the REALITY
+  # fallback path, and valid even when target != SNI.
+  rtt_ms="$(curl -k -o /dev/null -s --max-time 10 --connect-to "${sni}:443:${target}:443" \
+    -w '%{time_connect}\n' "https://${sni}/" 2>/dev/null || true)"
   if [[ -n "$rtt_ms" ]]; then
     rtt_ms="$(awk -v t="$rtt_ms" 'BEGIN{printf "%d", t*1000}')"
   fi
-  server_header="$(curl -sI --max-time 10 "https://${target}/" 2>/dev/null | tr -d '\r' | grep -i -m1 '^server:' || true)"
+  server_header="$(curl -k -sI --max-time 10 --connect-to "${sni}:443:${target}:443" \
+    "https://${sni}/" 2>/dev/null | tr -d '\r' | grep -i -m1 '^server:' || true)"
 
   hints_text="$(printf '%s %s' "$issuer" "$server_header" | tr '[:upper:]' '[:lower:]')"
   case "$hints_text" in
@@ -408,18 +414,39 @@ check_target() {
   [[ -n "$server_header" ]] && printf '  %s\n' "$server_header"
 
   printf '  Диагностика xray tls ping (PQ key exchange, только информация):\n'
-  if [[ -x "${XRAY_BIN:-}" ]]; then
-    timeout 20 "$XRAY_BIN" tls ping "$target" >"$ping_file" 2>&1 || true
+  printf '    Проверяемый адрес: IP target=%s, SNI=%s\n' "${ping_ip:-не определён}" "$sni"
+  tls_ping_ok="no"
+  if [[ -x "${XRAY_BIN:-}" && -n "$ping_ip" ]]; then
+    # -ip pins the physical address to the target IP while the domain
+    # argument supplies the actual SNI, even when target != SNI.
+    timeout 20 "$XRAY_BIN" tls ping -ip "$ping_ip" "$sni" >"$ping_file" 2>&1 || true
     if grep -q -E 'Handshake|TLS Version|Post-Quantum' "$ping_file"; then
-      grep -E 'Handshake succeeded|Handshake failure|TLS Version:|Post-Quantum' "$ping_file" | sed 's/\t/ /g; s/^/    /' || true
-      if grep -q 'Post-Quantum.*false' "$ping_file"; then
-        printf '    Примечание: target не предложил X25519MLKEM768 в tls ping; это не ошибка само по себе (возможен обычный X25519).\n'
-      fi
+      tls_ping_ok="yes"
+    fi
+  fi
+  if [[ "$tls_ping_ok" != "yes" && -x "${XRAY_BIN:-}" && "$target" == "$sni" ]]; then
+    # Plain mode is only equivalent when SNI == target.
+    printf '    Запасной режим (SNI == target): xray tls ping %s\n' "$sni"
+    timeout 20 "$XRAY_BIN" tls ping "$sni" >"$ping_file" 2>&1 || true
+    if grep -q -E 'Handshake|TLS Version|Post-Quantum' "$ping_file"; then
+      tls_ping_ok="yes"
+    fi
+  fi
+  if [[ "$tls_ping_ok" == "yes" ]]; then
+    grep -E 'Handshake succeeded|Handshake failure|TLS Version:|Post-Quantum' "$ping_file" | sed 's/\t/ /g; s/^/    /' || true
+    if grep -q 'Post-Quantum.*false' "$ping_file"; then
+      printf '    Примечание: по этому IP target не предложил X25519MLKEM768 в tls ping; это не ошибка само по себе (возможен обычный X25519).\n'
+    fi
+  elif [[ ! -x "${XRAY_BIN:-}" ]]; then
+    printf '    xray недоступен — диагностика пропущена\n'
+  elif [[ "$target" != "$sni" ]]; then
+    if [[ -z "$ping_ip" ]]; then
+      warn "IP target не определён из DNS — xray tls ping пропущен, фактический SNI через tls ping не проверен."
     else
-      printf '    нет полезного вывода от xray tls ping\n'
+      warn "Режим xray tls ping -ip недоступен или не дал результата в этой версии Xray — фактический SNI через tls ping не проверен. Запуск tls ping с target вместо SNI намеренно не выполнялся, чтобы не выдавать его за проверку SNI."
     fi
   else
-    printf '    xray недоступен — диагностика пропущена\n'
+    printf '    нет полезного вывода от xray tls ping\n'
   fi
 
   if [[ "$protocol" != "TLSv1.3" ]]; then
@@ -490,17 +517,34 @@ make_fallback_limit() {
 }
 
 generate_fallback_limits() {
-  # $1 = target host. Sets FALLBACK_UPLOAD_JSON / FALLBACK_DOWNLOAD_JSON to randomized values.
-  local target="$1" size
-  size="$(curl -sI --max-time 10 "https://${target}/" 2>/dev/null | tr -d '\r' \
+  # $1 = target host, $2 = configured SNI (defaults to $1).
+  # Sets FALLBACK_UPLOAD_JSON / FALLBACK_DOWNLOAD_JSON to randomized values.
+  # The probe physically connects to the target but keeps SNI/Host = $2.
+  local target="$1" sni="${2:-$1}" size
+  size="$(curl -k -sI --max-time 10 --connect-to "${sni}:443:${target}:443" "https://${sni}/" 2>/dev/null | tr -d '\r' \
     | tr '[:upper:]' '[:lower:]' | awk -F: '$1 == "content-length:" {v=$2; gsub(/[[:space:]]/, "", v); print v; exit}' || true)"
   FALLBACK_UPLOAD_JSON="$(make_fallback_limit "$size")"
   FALLBACK_DOWNLOAD_JSON="$(make_fallback_limit "$size")"
 }
 
+curl_exit_reason() {
+  case "$1" in
+    0) printf 'ok' ;;
+    7) printf 'connect failed' ;;
+    18) printf 'partial transfer (connection closed mid-body)' ;;
+    28) printf 'timeout' ;;
+    47) printf 'too many redirects' ;;
+    56) printf 'receive failure / connection reset' ;;
+    63) printf 'max-filesize exceeded' ;;
+    *) printf 'curl exit %s' "$1" ;;
+  esac
+}
+
 check_camouflage() {
   local target_full target_host sni direct_fp direct_fp2 local_fp probe protocol alpn
-  local direct_status local_status direct_body local_body direct_hash local_hash direct_size local_size verdict
+  local direct_status local_status direct_body local_body direct_headers local_headers
+  local direct_hash local_hash direct_size local_size direct_location local_location
+  local direct_rc local_rc direct_incomplete local_incomplete verdict
   local fails=0 warns=0
   target_full="$(jq -r '.target' "$STATE_FILE")"
   target_host="${target_full%:443}"
@@ -554,27 +598,66 @@ check_camouflage() {
   fi
   rm -f "$probe"
 
-  # Same SNI and same HTTP Host on both sides: the direct probe uses $sni
-  # as the URL host, the local probe pins $sni to 127.0.0.1 via --resolve.
+  # Same SNI and HTTP Host on both sides, different physical endpoints:
+  # the direct probe physically connects to the target (--connect-to)
+  # while keeping SNI/Host = $sni; the local probe pins $sni to 127.0.0.1
+  # via --resolve. Headers (-D) and the real curl exit code are captured
+  # so redirects and incomplete transfers cannot masquerade as PASS.
   direct_body="$(mktemp)"
   local_body="$(mktemp)"
-  direct_status="$(curl -k -s --max-time 10 --max-filesize 10485760 -o "$direct_body" -w '%{http_code}' \
-    "https://${sni}/" 2>/dev/null || true)"
-  local_status="$(curl -k -s --max-time 10 --max-filesize 10485760 -o "$local_body" -w '%{http_code}' \
-    --resolve "${sni}:443:127.0.0.1" "https://${sni}/" 2>/dev/null || true)"
+  direct_headers="$(mktemp)"
+  local_headers="$(mktemp)"
+  direct_rc=0
+  local_rc=0
+  direct_status="$(curl -k -s --max-time 10 --max-filesize 10485760 \
+    --connect-to "${sni}:443:${target_host}:443" \
+    -D "$direct_headers" -o "$direct_body" -w '%{http_code}' \
+    "https://${sni}/" 2>/dev/null)" || direct_rc=$?
+  local_status="$(curl -k -s --max-time 10 --max-filesize 10485760 \
+    --resolve "${sni}:443:127.0.0.1" \
+    -D "$local_headers" -o "$local_body" -w '%{http_code}' \
+    "https://${sni}/" 2>/dev/null)" || local_rc=$?
   direct_hash="$(sha256sum "$direct_body" 2>/dev/null | awk '{print $1}')"
   local_hash="$(sha256sum "$local_body" 2>/dev/null | awk '{print $1}')"
   direct_size="$(stat -c %s "$direct_body" 2>/dev/null || printf '0')"
   local_size="$(stat -c %s "$local_body" 2>/dev/null || printf '0')"
-  printf '  HTTP напрямую (SNI/Host=%s): %s (тело %s байт, sha256 %s)\n' \
-    "$sni" "${direct_status:-ошибка}" "$direct_size" "${direct_hash:-нет}"
-  printf '  HTTP через VPS fallback:     %s (тело %s байт, sha256 %s)\n' \
-    "${local_status:-ошибка}" "$local_size" "${local_hash:-нет}"
-  rm -f "$direct_body" "$local_body"
+  direct_location="$(awk '{ line=$0; key=line; sub(/:.*/, "", key); if (tolower(key) == "location") { sub(/^[^:]*:[[:space:]]*/, "", line); sub(/[[:space:]]+$/, "", line); sub(/\r$/, "", line); loc=line } } END { print loc }' "$direct_headers" 2>/dev/null || true)"
+  local_location="$(awk '{ line=$0; key=line; sub(/:.*/, "", key); if (tolower(key) == "location") { sub(/^[^:]*:[[:space:]]*/, "", line); sub(/[[:space:]]+$/, "", line); sub(/\r$/, "", line); loc=line } } END { print loc }' "$local_headers" 2>/dev/null || true)"
+  direct_incomplete="no"
+  local_incomplete="no"
+  if ((direct_rc != 0)) || [[ -z "$direct_status" || "$direct_status" == "000" ]]; then
+    direct_incomplete="yes"
+  fi
+  if ((local_rc != 0)) || [[ -z "$local_status" || "$local_status" == "000" ]]; then
+    local_incomplete="yes"
+  fi
+  printf '  HTTP напрямую (физически target=%s, SNI/Host=%s): %s (тело %s байт, sha256 %s, curl exit %s; Location: %s)\n' \
+    "$target_host" "$sni" "${direct_status:-ошибка}" "$direct_size" "${direct_hash:-нет}" "$direct_rc" "${direct_location:-<нет>}"
+  printf '  HTTP через VPS fallback (127.0.0.1, SNI/Host=%s): %s (тело %s байт, sha256 %s, curl exit %s; Location: %s)\n' \
+    "$sni" "${local_status:-ошибка}" "$local_size" "${local_hash:-нет}" "$local_rc" "${local_location:-<нет>}"
+  if [[ "$direct_incomplete" == "yes" || "$local_incomplete" == "yes" ]]; then
+    printf '  Неполнота ответов: direct неполный=%s (curl exit %s: %s), local неполный=%s (curl exit %s: %s)\n' \
+      "$direct_incomplete" "$direct_rc" "$(curl_exit_reason "$direct_rc")" \
+      "$local_incomplete" "$local_rc" "$(curl_exit_reason "$local_rc")"
+  fi
+  rm -f "$direct_body" "$local_body" "$direct_headers" "$local_headers"
 
-  if [[ -z "$local_status" || "$local_status" == "000" ]]; then
-    warn "Fallback через VPS не ответил — внешний наблюдатель увидит ошибку вместо сайта target."
+  if [[ "$local_incomplete" == "yes" && "$direct_incomplete" == "yes" ]]; then
+    if [[ "$direct_rc" == "$local_rc" && "$direct_status" == "$local_status" \
+       && "$direct_location" == "$local_location" \
+       && -n "$direct_hash" && "$direct_hash" == "$local_hash" ]]; then
+      warn "Оба HTTP-ответа неполны одинаково (curl exit direct=$direct_rc: $(curl_exit_reason "$direct_rc"); local=$local_rc: $(curl_exit_reason "$local_rc")) — совпадение тел лишь в неполном виде, PASS не засчитывается."
+      warns=$((warns + 1))
+    else
+      warn "Неполные HTTP-ответы различаются (curl exit direct=$direct_rc, local=$local_rc; статусы ${direct_status:-ошибка} / ${local_status:-ошибка}): fallback не эквивалентен target."
+      fails=$((fails + 1))
+    fi
+  elif [[ "$local_incomplete" == "yes" ]]; then
+    warn "Fallback через VPS не завершил передачу полностью (curl exit $local_rc: $(curl_exit_reason "$local_rc"), HTTP ${local_status:-ошибка}): частично скачанное тело не может давать PASS."
     fails=$((fails + 1))
+  elif [[ "$direct_incomplete" == "yes" ]]; then
+    warn "Прямая проба target не завершена полностью (curl exit $direct_rc: $(curl_exit_reason "$direct_rc")), а fallback завершён: прямое сравнение ненадёжно, PASS не засчитывается."
+    warns=$((warns + 1))
   elif [[ "$local_status" != "$direct_status" ]]; then
     case "$local_status" in
       403|404|5??)
@@ -591,6 +674,17 @@ check_camouflage() {
       403|404|5??)
         warn "Оба ответа HTTP $local_status: fallback совпадает с target, но сам target отдаёт ошибку — это не успешный сайт, проверь target, SNI и Host."
         warns=$((warns + 1))
+        ;;
+      3??)
+        if [[ "$direct_location" != "$local_location" ]]; then
+          warn "Одинаковый HTTP $local_status, но redirect target различается (прямой Location: ${direct_location:-<нет>}; через VPS: ${local_location:-<нет>}): PASS не засчитывается."
+          warns=$((warns + 1))
+        elif [[ -n "$direct_hash" && "$direct_hash" == "$local_hash" ]]; then
+          printf '  [OK] HTTP-статус, Location и тело fallback совпадают с прямым ответом target.\n'
+        else
+          warn "HTTP-статус ($local_status) и Location совпали, но тела ответов различаются; эквивалентность частичная."
+          warns=$((warns + 1))
+        fi
         ;;
       *)
         if [[ -n "$direct_hash" && "$direct_hash" == "$local_hash" ]]; then
@@ -934,7 +1028,7 @@ initial_install() {
   if [[ "$fb_answer" =~ ^[YyДд]$ ]]; then
     fallback_enabled="yes"
     fallback_limited_json="true"
-    generate_fallback_limits "$target"
+    generate_fallback_limits "$target" "$sni"
     info "Случайные значения limitFallback сгенерированы (upload: $FALLBACK_UPLOAD_JSON; download: $FALLBACK_DOWNLOAD_JSON)."
   fi
 
