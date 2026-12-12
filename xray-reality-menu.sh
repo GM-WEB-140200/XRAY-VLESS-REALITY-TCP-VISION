@@ -539,6 +539,10 @@ generate_fallback_limits() {
   FALLBACK_DOWNLOAD_JSON="$(make_fallback_limit "$size")"
 }
 
+find_free_tcp_port() {
+  python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
+
 curl_exit_reason() {
   case "$1" in
     0) printf 'ok' ;;
@@ -688,7 +692,15 @@ check_camouflage() {
         warns=$((warns + 1))
         ;;
       3??)
-        if [[ "$direct_location" != "$local_location" ]]; then
+        if [[ "$local_status" == "301" || "$local_status" == "302" || "$local_status" == "303" \
+           || "$local_status" == "307" || "$local_status" == "308" ]] \
+           && [[ -z "$direct_location" && -z "$local_location" ]]; then
+          # Both sides redirecting nowhere is not equivalence: with no
+          # Location header there is no redirect target to compare, and
+          # equal (often empty) bodies must not turn this into a PASS.
+          warn "Оба ответа HTTP $local_status без Location: redirect target не подтверждён, PASS не засчитывается."
+          warns=$((warns + 1))
+        elif [[ "$direct_location" != "$local_location" ]]; then
           warn "Одинаковый HTTP $local_status, но redirect target различается (прямой Location: ${direct_location:-<нет>}; через VPS: ${local_location:-<нет>}): PASS не засчитывается."
           warns=$((warns + 1))
         elif [[ -n "$direct_hash" && "$direct_hash" == "$local_hash" ]]; then
@@ -876,6 +888,7 @@ check_client_connection() {
   # Catches fingerprint/target incompatibilities (e.g. "tls: invalid server
   # key share") that the unauthenticated camouflage probe cannot see.
   local name="$1" uuid sid spider_x fingerprint pbk sni candidate log_file body_file pid rc status title
+  local port="" listen_pid="" try
   if ! jq -e --arg n "$name" '.clients[] | select(.name == $n)' "$STATE_FILE" >/dev/null; then
     warn "Клиент '$name' не найден."
     return 1
@@ -889,6 +902,36 @@ check_client_connection() {
   pbk="$(jq -r '.public_key' "$STATE_FILE")"
   sni="$(jq -r '.server_name' "$STATE_FILE")"
 
+  pid=""
+  candidate=""
+  log_file=""
+  body_file=""
+  cleanup_client_check() {
+    if [[ -n "${pid:-}" ]]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      pid=""
+    fi
+    if [[ -n "${candidate:-}" ]]; then rm -f "$candidate"; candidate=""; fi
+    if [[ -n "${log_file:-}" ]]; then rm -f "$log_file"; log_file=""; fi
+    if [[ -n "${body_file:-}" ]]; then rm -f "$body_file"; body_file=""; fi
+  }
+  trap cleanup_client_check EXIT INT TERM
+
+  port="$(find_free_tcp_port 2>/dev/null || true)"
+  if [[ ! "$port" =~ ^[0-9]+$ ]] || ((port < 1 || port > 65535)); then
+    warn "Не удалось выделить свободный TCP-порт для временной проверки клиента."
+    trap - EXIT INT TERM
+    cleanup_client_check
+    return 1
+  fi
+  if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
+    warn "Выбранный свободный порт $port уже занят — проверка остановлена, curl не запускался."
+    trap - EXIT INT TERM
+    cleanup_client_check
+    return 1
+  fi
+
   candidate="$(mktemp /tmp/xray-client-check.XXXXXX.json)"
   chmod 600 "$candidate"
   log_file="$(mktemp /tmp/xray-client-check.XXXXXX.log)"
@@ -896,9 +939,9 @@ check_client_connection() {
   # loglevel info (not warning) so handshake errors such as
   # "tls: invalid server key share" reach the log and the hint below.
   jq -n --arg uuid "$uuid" --arg sid "$sid" --arg spider_x "$spider_x" \
-    --arg fingerprint "$fingerprint" --arg pbk "$pbk" --arg sni "$sni" \
+    --arg fingerprint "$fingerprint" --arg pbk "$pbk" --arg sni "$sni" --argjson port "$port" \
     '{log:{loglevel:"info"},
-      inbounds:[{listen:"127.0.0.1",port:11080,protocol:"socks",settings:{udp:false}}],
+      inbounds:[{listen:"127.0.0.1",port:$port,protocol:"socks",settings:{udp:false}}],
       outbounds:[{protocol:"vless",
         settings:{vnext:[{address:"127.0.0.1",port:443,
           users:[{id:$uuid,encryption:"none",flow:"xtls-rprx-vision"}]}]},
@@ -907,24 +950,40 @@ check_client_connection() {
     > "$candidate"
   if ! "$XRAY_BIN" run -test -config "$candidate" >/dev/null 2>&1; then
     warn "Временный клиентский конфиг для '$name' не прошёл xray run -test."
-    rm -f "$candidate" "$log_file" "$body_file"
+    trap - EXIT INT TERM
+    cleanup_client_check
     return 1
   fi
 
-  info "Проверка клиентского подключения '$name' через loopback (fp=$fingerprint, SNI=$sni)..."
+  info "Проверка клиентского подключения '$name' через loopback (fp=$fingerprint, SNI=$sni, порт $port)..."
   "$XRAY_BIN" run -config "$candidate" >"$log_file" 2>&1 &
   pid=$!
-  sleep 2
+  listen_pid=""
+  for ((try = 1; try <= 25; try++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    listen_pid="$(ss -ltnpH "sport = :$port" 2>/dev/null | grep -o 'pid=[0-9][0-9]*' | head -n 1 | cut -d= -f2 || true)"
+    [[ "$listen_pid" == "$pid" ]] && break
+    sleep 0.2
+  done
+  if [[ "$listen_pid" != "$pid" ]]; then
+    warn "Временный Xray (pid $pid) не занял порт $port как listener (listener pid: ${listen_pid:-нет}): проверка остановлена, curl не запускался во избежание ложного результата через чужой SOCKS."
+    trap - EXIT INT TERM
+    cleanup_client_check
+    return 1
+  fi
+  printf '  Listener проверен: 127.0.0.1:%s принадлежит временному Xray pid=%s.\n' "$port" "$pid"
+
   rc=0
-  status="$(curl -s --max-time 25 --socks5-hostname 127.0.0.1:11080 \
+  status="$(curl -s --max-time 25 --socks5-hostname "127.0.0.1:$port" \
     -o "$body_file" -w '%{http_code}' https://example.com/ 2>/dev/null)" || rc=$?
   title="$(grep -o '<title>[^<]*</title>' "$body_file" 2>/dev/null | head -1 || true)"
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
 
   if [[ "$rc" -eq 0 && "$status" == "200" && -n "$title" ]]; then
     info "Клиент '$name' работает: через REALITY получен $title (HTTP $status)."
-    rm -f "$candidate" "$log_file" "$body_file"
+    trap - EXIT INT TERM
+    cleanup_client_check
     return 0
   fi
 
@@ -932,7 +991,8 @@ check_client_connection() {
   if grep -q 'invalid server key share' "$log_file" 2>/dev/null; then
     warn "Видна ошибка 'tls: invalid server key share': fingerprint '$fingerprint' несовместим с этой связкой target/Xray (наблюдалось у Firefox-профилей на не-PQ target с актуальным Xray). Попробуй добавить клиента с другим fingerprint (например hellochrome_131 или safari) и повтори проверку; существующие клиенты при этом не изменяются."
   fi
-  rm -f "$candidate" "$log_file" "$body_file"
+  trap - EXIT INT TERM
+  cleanup_client_check
   return 1
 }
 
