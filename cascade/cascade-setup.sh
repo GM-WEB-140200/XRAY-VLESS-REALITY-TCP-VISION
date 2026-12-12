@@ -100,6 +100,7 @@ PATH_VALUE="$(jq -r '.path' "$WORK_DIR/link.json")"
 MODE="$(jq -r '.mode' "$WORK_DIR/link.json")"
 HTTP_HOST="$(jq -r '.host' "$WORK_DIR/link.json")"
 REMOTE_ID="$(jq -r '.id' "$WORK_DIR/link.json")"
+SPIDER_X="/$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
 
 printf '\n=== Параметры исходящего узла ===\n'
 printf '  outbound tag: %s\n  upstream:     %s:%s\n  transport:    %s\n  SNI:          %s\n' "$TAG" "$ADDRESS" "$PORT" "$NETWORK" "$SNI"
@@ -136,21 +137,21 @@ done
 if [[ "$NETWORK" == "tcp" ]]; then
   jq -n --arg tag "$TAG" --arg address "$ADDRESS" --argjson port "$PORT" \
     --arg id "$REMOTE_ID" --arg flow "$FLOW" --arg sni "$SNI" \
-    --arg fp "$FP" --arg password "$PASSWORD" --arg sid "$SID" \
+    --arg fp "$FP" --arg password "$PASSWORD" --arg sid "$SID" --arg spider_x "$SPIDER_X" \
     '{tag:$tag,protocol:"vless",
       settings:{vnext:[{address:$address,port:$port,users:[{id:$id,encryption:"none",flow:$flow}]}]},
       streamSettings:{network:"tcp",security:"reality",
-        realitySettings:{serverName:$sni,fingerprint:$fp,password:$password,shortId:$sid,spiderX:"/"}}}' \
+        realitySettings:{serverName:$sni,fingerprint:$fp,password:$password,shortId:$sid,spiderX:$spider_x}}}' \
     > "$WORK_DIR/outbound.json"
 else
   jq -n --arg tag "$TAG" --arg address "$ADDRESS" --argjson port "$PORT" \
     --arg id "$REMOTE_ID" --arg sni "$SNI" --arg fp "$FP" \
     --arg password "$PASSWORD" --arg sid "$SID" --arg path "$PATH_VALUE" \
-    --arg mode "$MODE" --arg host "$HTTP_HOST" \
+    --arg mode "$MODE" --arg host "$HTTP_HOST" --arg spider_x "$SPIDER_X" \
     '{tag:$tag,protocol:"vless",
       settings:{vnext:[{address:$address,port:$port,users:[{id:$id,encryption:"none"}]}]},
       streamSettings:{network:"xhttp",security:"reality",
-        realitySettings:{serverName:$sni,fingerprint:$fp,password:$password,shortId:$sid,spiderX:"/"},
+        realitySettings:{serverName:$sni,fingerprint:$fp,password:$password,shortId:$sid,spiderX:$spider_x},
         xhttpSettings:{path:$path,host:$host,mode:$mode}}}' \
     > "$WORK_DIR/outbound.json"
 fi
