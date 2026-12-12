@@ -916,7 +916,11 @@ check_client_connection() {
     if [[ -n "${log_file:-}" ]]; then rm -f "$log_file"; log_file=""; fi
     if [[ -n "${body_file:-}" ]]; then rm -f "$body_file"; body_file=""; fi
   }
-  trap cleanup_client_check EXIT INT TERM
+  # INT (Ctrl-C) only cleans up and lets the menu continue; TERM cleans up
+  # and terminates the script, as a caller sending SIGTERM expects.
+  trap cleanup_client_check EXIT
+  trap cleanup_client_check INT
+  trap 'cleanup_client_check; trap - EXIT INT TERM; exit 143' TERM
 
   port="$(find_free_tcp_port 2>/dev/null || true)"
   if [[ ! "$port" =~ ^[0-9]+$ ]] || ((port < 1 || port > 65535)); then
