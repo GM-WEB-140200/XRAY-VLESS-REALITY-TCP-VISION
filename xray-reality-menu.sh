@@ -893,9 +893,11 @@ check_client_connection() {
   chmod 600 "$candidate"
   log_file="$(mktemp /tmp/xray-client-check.XXXXXX.log)"
   body_file="$(mktemp)"
+  # loglevel info (not warning) so handshake errors such as
+  # "tls: invalid server key share" reach the log and the hint below.
   jq -n --arg uuid "$uuid" --arg sid "$sid" --arg spider_x "$spider_x" \
     --arg fingerprint "$fingerprint" --arg pbk "$pbk" --arg sni "$sni" \
-    '{log:{loglevel:"warning"},
+    '{log:{loglevel:"info"},
       inbounds:[{listen:"127.0.0.1",port:11080,protocol:"socks",settings:{udp:false}}],
       outbounds:[{protocol:"vless",
         settings:{vnext:[{address:"127.0.0.1",port:443,
