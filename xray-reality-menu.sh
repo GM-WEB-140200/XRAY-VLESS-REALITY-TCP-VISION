@@ -273,6 +273,18 @@ random_between() {
   printf '%s' $((min + (16#$value % span)))
 }
 
+probe_tls_protocol() {
+  # $1 = file with openssl s_client output. OpenSSL 1.1/4.x print a
+  # "Protocol  : TLSv1.3" session line; OpenSSL 3.0 (Ubuntu 24.04) only
+  # prints "New, TLSv1.3, Cipher is ...". Accept both formats.
+  local file="$1" p
+  p="$(grep -m1 -E '^[[:space:]]*Protocol[[:space:]]*:' "$file" | awk -F: '{print $2}' | tr -d ' \r' || true)"
+  if [[ -z "$p" ]]; then
+    p="$(grep -m1 -oE 'New, TLSv[0-9.]+' "$file" | awk '{print $2}' | tr -d ',' || true)"
+  fi
+  printf '%s' "$p"
+}
+
 leaf_cert_fingerprint() {
   # $1 = host:port, $2 = servername. Prints SHA256 fingerprint of the leaf cert, or empty.
   local connect_host="$1" server_name="$2" fp
@@ -317,7 +329,7 @@ check_target() {
     return 0
   fi
 
-  protocol="$(grep -m1 -E '^[[:space:]]*Protocol[[:space:]]*:' "$probe" | awk -F: '{print $2}' | tr -d ' \r' || true)"
+  protocol="$(probe_tls_protocol "$probe")"
   alpn="$(grep -m1 'ALPN protocol:' "$probe" | awk -F: '{print $2}' | tr -d ' \r' || true)"
   sans="$(openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null || true)"
   if [[ -z "$sans" ]]; then
@@ -581,7 +593,7 @@ check_camouflage() {
   probe="$(mktemp)"
   if timeout 15 openssl s_client -connect "127.0.0.1:443" -servername "$sni" -alpn h2 -showcerts \
       </dev/null >"$probe" 2>/dev/null; then
-    protocol="$(grep -m1 -E '^[[:space:]]*Protocol[[:space:]]*:' "$probe" | awk -F: '{print $2}' | tr -d ' \r' || true)"
+    protocol="$(probe_tls_protocol "$probe")"
     alpn="$(grep -m1 'ALPN protocol:' "$probe" | awk -F: '{print $2}' | tr -d ' \r' || true)"
     printf '  Через VPS: TLS %s, ALPN %s\n' "${protocol:-не определён}" "${alpn:-нет}"
     if [[ "$protocol" != "TLSv1.3" ]]; then
