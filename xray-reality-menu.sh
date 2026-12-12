@@ -256,7 +256,7 @@ normalize_fingerprint() {
 prompt_fingerprint() {
   local fp_input fp
   printf 'Fingerprint клиента — профиль TLS ClientHello в клиентской ссылке.\n' >&2
-  printf 'firefox — по умолчанию (проверено в реальной связке). Гарантированно MLKEM-совместимые: hellofirefox_148, hellochrome_131, hellochrome_133, hellochrome_155, hellosafari_26_3, random (выбирает modern-профиль при старте Xray). Остальные точные ключи Xray (chrome, safari, ios, android, edge, hellochrome_120, hellofirefox_120 и т.п.) — экспериментальные варианты без гарантии MLKEM.\n' >&2
+  printf 'firefox — по умолчанию (проверено в реальной связке). Гарантированно MLKEM-совместимые: hellofirefox_148, hellochrome_131, hellochrome_133, hellochrome_155, hellosafari_26_3, random (выбирает modern-профиль при старте Xray). Остальные точные ключи Xray (chrome, safari, ios, android, edge, hellochrome_120, hellofirefox_120 и т.п.) — экспериментальные варианты без гарантии MLKEM. На части связок Firefox-профили дают ошибку invalid server key share — после установки проверь клиента пунктом 11 меню.\n' >&2
   read -r -p "Fingerprint [firefox]: " fp_input
   fp="$(normalize_fingerprint "${fp_input:-firefox}")"
   if ! valid_fingerprint "$fp"; then
@@ -870,6 +870,70 @@ show_client() {
   qrencode -t UTF8 "$link"
 }
 
+check_client_connection() {
+  # Loopback self-test: start a temporary Xray SOCKS client using this
+  # client's own credentials against 127.0.0.1:443 and fetch a known site.
+  # Catches fingerprint/target incompatibilities (e.g. "tls: invalid server
+  # key share") that the unauthenticated camouflage probe cannot see.
+  local name="$1" uuid sid spider_x fingerprint pbk sni candidate log_file body_file pid rc status title
+  if ! jq -e --arg n "$name" '.clients[] | select(.name == $n)' "$STATE_FILE" >/dev/null; then
+    warn "Клиент '$name' не найден."
+    return 1
+  fi
+  uuid="$(jq -r --arg n "$name" '.clients[] | select(.name == $n) | .uuid' "$STATE_FILE")"
+  sid="$(jq -r --arg n "$name" '.clients[] | select(.name == $n) | .short_id' "$STATE_FILE")"
+  spider_x="$(jq -r --arg n "$name" '.clients[] | select(.name == $n) | .spider_x' "$STATE_FILE")"
+  fingerprint="$(jq -r --arg n "$name" '.clients[] | select(.name == $n) | .fingerprint // "firefox"' "$STATE_FILE")"
+  fingerprint="$(normalize_fingerprint "$fingerprint")"
+  valid_fingerprint "$fingerprint" || fingerprint="firefox"
+  pbk="$(jq -r '.public_key' "$STATE_FILE")"
+  sni="$(jq -r '.server_name' "$STATE_FILE")"
+
+  candidate="$(mktemp /tmp/xray-client-check.XXXXXX.json)"
+  chmod 600 "$candidate"
+  log_file="$(mktemp /tmp/xray-client-check.XXXXXX.log)"
+  body_file="$(mktemp)"
+  jq -n --arg uuid "$uuid" --arg sid "$sid" --arg spider_x "$spider_x" \
+    --arg fingerprint "$fingerprint" --arg pbk "$pbk" --arg sni "$sni" \
+    '{log:{loglevel:"warning"},
+      inbounds:[{listen:"127.0.0.1",port:11080,protocol:"socks",settings:{udp:false}}],
+      outbounds:[{protocol:"vless",
+        settings:{vnext:[{address:"127.0.0.1",port:443,
+          users:[{id:$uuid,encryption:"none",flow:"xtls-rprx-vision"}]}]},
+        streamSettings:{network:"tcp",security:"reality",
+          realitySettings:{serverName:$sni,fingerprint:$fingerprint,password:$pbk,shortId:$sid,spiderX:$spider_x}}}]}' \
+    > "$candidate"
+  if ! "$XRAY_BIN" run -test -config "$candidate" >/dev/null 2>&1; then
+    warn "Временный клиентский конфиг для '$name' не прошёл xray run -test."
+    rm -f "$candidate" "$log_file" "$body_file"
+    return 1
+  fi
+
+  info "Проверка клиентского подключения '$name' через loopback (fp=$fingerprint, SNI=$sni)..."
+  "$XRAY_BIN" run -config "$candidate" >"$log_file" 2>&1 &
+  pid=$!
+  sleep 2
+  rc=0
+  status="$(curl -s --max-time 25 --socks5-hostname 127.0.0.1:11080 \
+    -o "$body_file" -w '%{http_code}' https://example.com/ 2>/dev/null)" || rc=$?
+  title="$(grep -o '<title>[^<]*</title>' "$body_file" 2>/dev/null | head -1 || true)"
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+
+  if [[ "$rc" -eq 0 && "$status" == "200" && -n "$title" ]]; then
+    info "Клиент '$name' работает: через REALITY получен $title (HTTP $status)."
+    rm -f "$candidate" "$log_file" "$body_file"
+    return 0
+  fi
+
+  warn "Клиент '$name' НЕ работает через loopback REALITY (curl exit $rc: $(curl_exit_reason "$rc"), HTTP ${status:-ошибка}, title: ${title:-<нет>})."
+  if grep -q 'invalid server key share' "$log_file" 2>/dev/null; then
+    warn "Видна ошибка 'tls: invalid server key share': fingerprint '$fingerprint' несовместим с этой связкой target/Xray (наблюдалось у Firefox-профилей на не-PQ target с актуальным Xray). Попробуй добавить клиента с другим fingerprint (например hellochrome_131 или safari) и повтори проверку; существующие клиенты при этом не изменяются."
+  fi
+  rm -f "$candidate" "$log_file" "$body_file"
+  return 1
+}
+
 valid_client_name() { [[ "$1" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; }
 
 add_client() {
@@ -973,6 +1037,7 @@ menu_loop() {
 8) Настроить каскад через VLESS + REALITY
 9) Обновить RU geo-файлы
 10) Проверка маскировки REALITY
+11) Проверка клиентского подключения
 0) Выход
 MENU
     read -r -p "Выбери пункт: " choice
@@ -991,6 +1056,11 @@ MENU
       8) run_cascade_setup || true ;;
       9) run_geo_update || true ;;
       10) check_camouflage || true ;;
+      11)
+        list_clients
+        read -r -p "Имя клиента: " name
+        check_client_connection "$name" || true
+        ;;
       0) exit 0 ;;
       *) warn "Неизвестный пункт меню." ;;
     esac
