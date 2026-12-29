@@ -42,19 +42,11 @@
       "tag": "cascade-germany",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "192.0.2.10",
-            "port": 443,
-            "users": [
-              {
-                "id": "00000000-0000-4000-8000-000000000001",
-                "encryption": "none",
-                "flow": "xtls-rprx-vision"
-              }
-            ]
-          }
-        ]
+        "address": "192.0.2.10",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
       },
       "streamSettings": {
         "network": "tcp",
