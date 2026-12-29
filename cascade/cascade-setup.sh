@@ -129,7 +129,7 @@ if [[ "$CASCADE_MODE" == "warp" ]]; then
 fi
 
 printf '\n=== Параметры исходящего узла ===\n'
-printf '  outbound tag: %s\n  upstream:     %s:%s\n  transport:    %s\n  SNI:          %s\n  path:         %s\n' "$TAG" "$ADDRESS" "$PORT" "$NETWORK" "$SNI" "$CASCADE_MODE"
+printf '  outbound tag: %s\n  upstream:     %s:%s\n  transport:    %s\n  SNI:          %s\n  route mode:   %s\n' "$TAG" "$ADDRESS" "$PORT" "$NETWORK" "$SNI" "$CASCADE_MODE"
 if [[ "$CASCADE_MODE" == "warp" ]]; then
   printf '  dialerProxy:  %s (WARP WireGuard, без системного TUN)\n' "$DIALER_PROXY"
 else
