@@ -479,7 +479,7 @@ auto_register_warp() {
   rm -f "$profile_path"
 
   if [[ "$rc" -eq 0 ]]; then
-    read -r -p "Включить WARP сейчас для выбранного клиента? [y/N] " enable_now
+    read -r -p "Включить прямой WARP для клиента? ВНИМАНИЕ: это обходит немецкий каскад. [y/N] " enable_now
     if [[ "$enable_now" =~ ^[YyДд]$ ]]; then
       set_client_warp true || rc=$?
     fi
@@ -491,6 +491,16 @@ set_client_warp() {
   local enabled="$1" name candidate_config candidate_state
   jq -e --arg tag "$WARP_TAG" '.outbounds[]? | select(.tag == $tag and .protocol == "wireguard")' "$CONFIG" >/dev/null \
     || { warn "Сначала создай WARP-регистрацию автоматически (пункт 1) или импортируй профиль (пункт 2)."; return 1; }
+
+  if [[ "$enabled" == "true" ]] && jq -e '
+      .outbounds[]? |
+      select(.protocol == "vless"
+        and (.tag | startswith("cascade-"))
+        and .streamSettings.sockopt.dialerProxy == "warp-out")
+    ' "$CONFIG" >/dev/null; then
+    warn "Уже включён каскад WARP → Германия. Прямой WARP для клиента обошёл бы немецкий сервер; включение запрещено."
+    return 1
+  fi
 
   list_clients
   read -r -p "Имя клиента: " name
