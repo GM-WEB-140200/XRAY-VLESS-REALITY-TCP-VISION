@@ -949,8 +949,7 @@ check_client_connection() {
     '{log:{loglevel:"info"},
       inbounds:[{listen:"127.0.0.1",port:$port,protocol:"socks",settings:{udp:false}}],
       outbounds:[{protocol:"vless",
-        settings:{vnext:[{address:"127.0.0.1",port:443,
-          users:[{id:$uuid,encryption:"none",flow:"xtls-rprx-vision"}]}]},
+        settings:{address:"127.0.0.1",port:443,id:$uuid,encryption:"none",flow:"xtls-rprx-vision"},
         streamSettings:{network:"tcp",security:"reality",
           realitySettings:{serverName:$sni,fingerprint:$fingerprint,password:$pbk,shortId:$sid,spiderX:$spider_x}}}]}' \
     > "$candidate"
