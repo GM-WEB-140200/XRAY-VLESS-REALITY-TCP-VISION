@@ -10,31 +10,28 @@
     },
     {
       "tag": "warp-out",
-      "protocol": "wireguard",
+      "protocol": "masque",
       "settings": {
-        "secretKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        "address": [
-          "172.16.0.2/32"
-        ],
-        "peers": [
-          {
-            "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-            "endpoint": "engage.cloudflareclient.com:2408",
-            "allowedIPs": [
-              "0.0.0.0/0",
-              "::/0"
-            ],
-            "keepAlive": 25
-          }
-        ],
-        "mtu": 1280,
-        "reserved": [0, 0, 0],
-        "remoteDNS": ["1.1.1.1"],
-        "noKernelTun": true
+        "address": "162.159.198.2",
+        "port": 443,
+        "remoteDNS": ["1.1.1.1", "1.0.0.1"]
       },
       "streamSettings": {
-        "sockopt": {
-          "domainStrategy": "ForceIPv4"
+        "network": "masque",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "www.cloudflare.com",
+          "alpn": ["h2"]
+        },
+        "masqueSettings": {
+          "warp": {
+            "privateKey": "SYNTHETIC_TEST_PLACEHOLDER (BEGIN PRIVATE KEY injected at runtime)",
+            "publicKey": "SYNTHETIC_TEST_PLACEHOLDER (BEGIN PUBLIC KEY injected at runtime)",
+            "address": [
+              "172.16.0.2",
+              "2606:4700:110:8a7e:e791:f27:2c49:6b3b"
+            ]
+          }
         }
       }
     },
