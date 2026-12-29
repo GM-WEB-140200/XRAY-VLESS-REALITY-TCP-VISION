@@ -171,7 +171,7 @@ if [[ "$NETWORK" == "tcp" ]]; then
     --arg fp "$FP" --arg password "$PASSWORD" --arg sid "$SID" --arg spider_x "$SPIDER_X" \
     --arg dialer_proxy "$DIALER_PROXY" \
     '{tag:$tag,protocol:"vless",
-      settings:{vnext:[{address:$address,port:$port,users:[{id:$id,encryption:"none",flow:$flow}]}]},
+      settings:{address:$address,port:$port,id:$id,encryption:"none",flow:$flow},
       streamSettings:{network:"tcp",security:"reality",
         realitySettings:{serverName:$sni,fingerprint:$fp,password:$password,shortId:$sid,spiderX:$spider_x}}}
      | if $dialer_proxy != "" then
@@ -184,7 +184,7 @@ else
     --arg password "$PASSWORD" --arg sid "$SID" --arg path "$PATH_VALUE" \
     --arg mode "$MODE" --arg host "$HTTP_HOST" --arg spider_x "$SPIDER_X" \
     '{tag:$tag,protocol:"vless",
-      settings:{vnext:[{address:$address,port:$port,users:[{id:$id,encryption:"none"}]}]},
+      settings:{address:$address,port:$port,id:$id,encryption:"none"},
       streamSettings:{network:"xhttp",security:"reality",
         realitySettings:{serverName:$sni,fingerprint:$fp,password:$password,shortId:$sid,spiderX:$spider_x},
         xhttpSettings:{path:$path,host:$host,mode:$mode}}}' \
