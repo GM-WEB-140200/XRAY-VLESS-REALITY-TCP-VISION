@@ -87,6 +87,16 @@ except Exception as exc:
 fi
 unset link
 
+printf '\nВыбери транспорт до немецкого Reality-сервера:\n'
+printf '1) Прямое соединение (старый режим)\n'
+printf '2) Через Cloudflare WARP → немецкий Reality (нужен заранее зарегистрированный WARP)\n'
+read -r -p "Режим [1]: " cascade_mode </dev/tty
+case "${cascade_mode:-1}" in
+  1) CASCADE_MODE="direct"; DIALER_PROXY="" ;;
+  2) CASCADE_MODE="warp"; DIALER_PROXY="$WARP_TAG" ;;
+  *) die "Неизвестный режим каскада." ;;
+esac
+
 TAG="$(jq -r '.tag' "$WORK_DIR/link.json")"
 ADDRESS="$(jq -r '.address' "$WORK_DIR/link.json")"
 PORT="$(jq -r '.port' "$WORK_DIR/link.json")"
@@ -101,9 +111,30 @@ MODE="$(jq -r '.mode' "$WORK_DIR/link.json")"
 HTTP_HOST="$(jq -r '.host' "$WORK_DIR/link.json")"
 REMOTE_ID="$(jq -r '.id' "$WORK_DIR/link.json")"
 SPIDER_X="/$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
+WARP_USERS="$(jq -c '[.clients[]? | select(.warp == true) | .name]' "$STATE_FILE")"
+
+if [[ "$CASCADE_MODE" == "warp" ]]; then
+  [[ "$NETWORK" == "tcp" && "$FLOW" == "xtls-rprx-vision" ]] \
+    || die "Режим WARP → Германия поддерживает только VLESS + REALITY + TCP + Vision."
+  jq -e --arg tag "$WARP_TAG" '
+    .outbounds[]? |
+    select(.tag == $tag and .protocol == "wireguard"
+      and .settings.noKernelTun == true
+      and (.settings.secretKey | type == "string" and length > 0)
+      and (.settings.peers | type == "array" and length > 0))
+  ' "$CONFIG" >/dev/null \
+    || die "Не найден проверенный WARP WireGuard outbound '$WARP_TAG'. Сначала открой меню 7 → 1 и зарегистрируй бесплатный WARP."
+  [[ "$WARP_USERS" == "[]" ]] \
+    || die "Есть клиенты с прямым WARP = ON. Выключи WARP для каждого клиента (меню 7 → 4): иначе они обойдут немецкий каскад."
+fi
 
 printf '\n=== Параметры исходящего узла ===\n'
-printf '  outbound tag: %s\n  upstream:     %s:%s\n  transport:    %s\n  SNI:          %s\n' "$TAG" "$ADDRESS" "$PORT" "$NETWORK" "$SNI"
+printf '  outbound tag: %s\n  upstream:     %s:%s\n  transport:    %s\n  SNI:          %s\n  path:         %s\n' "$TAG" "$ADDRESS" "$PORT" "$NETWORK" "$SNI" "$CASCADE_MODE"
+if [[ "$CASCADE_MODE" == "warp" ]]; then
+  printf '  dialerProxy:  %s (WARP WireGuard, без системного TUN)\n' "$DIALER_PROXY"
+else
+  printf '  dialerProxy:  direct\n'
+fi
 printf 'UUID, ключ REALITY и shortId не выводятся.\n'
 
 RULE_COUNT="$(jq '(.routing.rules // []) | length' "$CONFIG")"
@@ -138,10 +169,14 @@ if [[ "$NETWORK" == "tcp" ]]; then
   jq -n --arg tag "$TAG" --arg address "$ADDRESS" --argjson port "$PORT" \
     --arg id "$REMOTE_ID" --arg flow "$FLOW" --arg sni "$SNI" \
     --arg fp "$FP" --arg password "$PASSWORD" --arg sid "$SID" --arg spider_x "$SPIDER_X" \
+    --arg dialer_proxy "$DIALER_PROXY" \
     '{tag:$tag,protocol:"vless",
       settings:{vnext:[{address:$address,port:$port,users:[{id:$id,encryption:"none",flow:$flow}]}]},
       streamSettings:{network:"tcp",security:"reality",
-        realitySettings:{serverName:$sni,fingerprint:$fp,password:$password,shortId:$sid,spiderX:$spider_x}}}' \
+        realitySettings:{serverName:$sni,fingerprint:$fp,password:$password,shortId:$sid,spiderX:$spider_x}}}
+     | if $dialer_proxy != "" then
+         .streamSettings.sockopt = {dialerProxy:$dialer_proxy,domainStrategy:"ForceIPv4"}
+       else . end' \
     > "$WORK_DIR/outbound.json"
 else
   jq -n --arg tag "$TAG" --arg address "$ADDRESS" --argjson port "$PORT" \
@@ -156,7 +191,6 @@ else
     > "$WORK_DIR/outbound.json"
 fi
 
-WARP_USERS="$(jq -c '[.clients[]? | select(.warp == true) | .name]' "$STATE_FILE")"
 CANDIDATE="$(mktemp "$(dirname "$CONFIG")/config.cascade.XXXXXX")"
 jq --arg tag "$TAG" --arg inbound "$INBOUND_TAG" --arg warp_tag "$WARP_TAG" \
   --arg warp_rule "$WARP_RULE_TAG" --argjson warp_users "$WARP_USERS" \
@@ -236,4 +270,12 @@ if ! systemctl restart xray || ! systemctl is-active --quiet xray; then
   die "Откат выполнен. Проверь journalctl -u xray."
 fi
 
-printf '\nКаскад настроен.\nOutbound: %s\nRU domains/IP: direct\nAds domains: block\nOther TCP/UDP: %s\nBackup: %s\n' "$TAG" "$TAG" "$BACKUP_CONFIG"
+printf '\nКаскад настроен.\n'
+printf 'Upstream: %s\n' "$TAG"
+if [[ "$CASCADE_MODE" == "warp" ]]; then
+  printf 'Transport: Cloudflare WARP → Germany (dialerProxy=%s)\n' "$DIALER_PROXY"
+  printf 'WARP failure: closed (direct-to-Germany fallback is not configured)\n'
+else
+  printf 'Transport: direct → Germany\n'
+fi
+printf 'RU domains/IP: direct\nAds domains: block\nOther TCP/UDP: %s\nBackup: %s\n' "$TAG" "$BACKUP_CONFIG"
