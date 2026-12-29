@@ -479,7 +479,7 @@ auto_register_warp() {
   rm -f "$profile_path"
 
   if [[ "$rc" -eq 0 ]]; then
-    read -r -p "Включить прямой WARP для клиента? ВНИМАНИЕ: это обходит немецкий каскад. [y/N] " enable_now
+    read -r -p "Включить прямой WARP для клиента? Если нужен каскад WARP → Германия, ответь Нет. [y/N] " enable_now
     if [[ "$enable_now" =~ ^[YyДд]$ ]]; then
       set_client_warp true || rc=$?
     fi
