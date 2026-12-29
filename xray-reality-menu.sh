@@ -887,7 +887,7 @@ check_client_connection() {
   # client's own credentials against 127.0.0.1:443 and fetch a known site.
   # Catches fingerprint/target incompatibilities (e.g. "tls: invalid server
   # key share") that the unauthenticated camouflage probe cannot see.
-  local name="$1" uuid sid spider_x fingerprint pbk sni candidate log_file body_file pid rc status title
+  local name="$1" uuid sid spider_x fingerprint pbk sni candidate log_file body_file ip_file pid rc status title ip_status egress_ip
   local port="" listen_pid="" try
   if ! jq -e --arg n "$name" '.clients[] | select(.name == $n)' "$STATE_FILE" >/dev/null; then
     warn "Клиент '$name' не найден."
@@ -915,6 +915,7 @@ check_client_connection() {
     if [[ -n "${candidate:-}" ]]; then rm -f "$candidate"; candidate=""; fi
     if [[ -n "${log_file:-}" ]]; then rm -f "$log_file"; log_file=""; fi
     if [[ -n "${body_file:-}" ]]; then rm -f "$body_file"; body_file=""; fi
+    if [[ -n "${ip_file:-}" ]]; then rm -f "$ip_file"; ip_file=""; fi
   }
   # INT (Ctrl-C) only cleans up and lets the menu continue; TERM cleans up
   # and terminates the script, as a caller sending SIGTERM expects.
@@ -940,6 +941,7 @@ check_client_connection() {
   chmod 600 "$candidate"
   log_file="$(mktemp /tmp/xray-client-check.XXXXXX.log)"
   body_file="$(mktemp)"
+  ip_file="$(mktemp)"
   # loglevel info (not warning) so handshake errors such as
   # "tls: invalid server key share" reach the log and the hint below.
   jq -n --arg uuid "$uuid" --arg sid "$sid" --arg spider_x "$spider_x" \
@@ -986,6 +988,19 @@ check_client_connection() {
 
   if [[ "$rc" -eq 0 && "$status" == "200" && -n "$title" ]]; then
     info "Клиент '$name' работает: через REALITY получен $title (HTTP $status)."
+    rc=0
+    ip_status="$(curl -sS --max-time 25 --socks5-hostname "127.0.0.1:$port" \
+      -o "$ip_file" -w '%{http_code}' https://api.ipify.org/ 2>/dev/null)" || rc=$?
+    if [[ "$rc" -eq 0 && "$ip_status" == "200" ]]; then
+      egress_ip="$(tr -d '[:space:]' < "$ip_file")"
+      if [[ "$egress_ip" =~ ^[0-9A-Fa-f:.]+$ ]]; then
+        info "Фактический внешний IPv4/IPv6 через текущий маршрут: $egress_ip"
+      else
+        warn "Сервис проверки IP вернул неожиданный ответ; основной тест соединения пройден."
+      fi
+    else
+      warn "Основной тест пройден, но api.ipify.org недоступен для дополнительного определения выходного IP."
+    fi
     trap - EXIT INT TERM
     cleanup_client_check
     return 0
