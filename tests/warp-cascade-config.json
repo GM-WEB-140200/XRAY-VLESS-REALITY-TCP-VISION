@@ -62,7 +62,7 @@
         "realitySettings": {
           "serverName": "example.com",
           "fingerprint": "chrome",
-          "password": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+          "password": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
           "shortId": "0123456789abcdef",
           "spiderX": "/"
         },
