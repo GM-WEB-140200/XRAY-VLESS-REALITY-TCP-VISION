@@ -175,20 +175,31 @@ fi
 
 PROBE_RC=1; PROBE_HTTP=""; PROBE_IP=""; PROBE_WARP=""; PROBE_LOC=""; PROBE_COLO=""; PROBE_TRACE_RC=1
 probe_socks() {
-  local port="$1"
-  local ip_file="$WORK/probe.ip" trace_file="$WORK/probe.trace" http rc=0
-  : > "$ip_file"; : > "$trace_file"
-  http="$(curl -4 -sS --socks5-hostname "127.0.0.1:$port" --connect-timeout 10 --max-time 40 \
-    -o "$ip_file" -w '%{http_code}' https://api.ipify.org 2>/dev/null)" || rc=$?
-  PROBE_RC="$rc"; PROBE_HTTP="$http"
-  PROBE_IP="$(tr -d '[:space:]' < "$ip_file" 2>/dev/null || true)"
-  rc=0
-  curl -4 -sS --socks5-hostname "127.0.0.1:$port" --connect-timeout 10 --max-time 40 \
-    -o "$trace_file" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || rc=$?
-  PROBE_WARP="$(grep -m1 '^warp=' "$trace_file" 2>/dev/null | cut -d= -f2- || true)"
-  PROBE_LOC="$(grep -m1 '^loc=' "$trace_file" 2>/dev/null | cut -d= -f2- || true)"
-  PROBE_COLO="$(grep -m1 '^colo=' "$trace_file" 2>/dev/null | cut -d= -f2- || true)"
-  PROBE_TRACE_RC="$rc"
+  local port="$1" attempt
+  local ip_file="$WORK/probe.ip" trace_file="$WORK/probe.trace" http rc
+  # One quick retry only for transient network failures; a persistent
+  # failure still fails the check. This avoids flaky diagnostics when WARP
+  # or the upstream briefly resets a single connection.
+  for attempt in 1 2; do
+    rc=0
+    : > "$ip_file"; : > "$trace_file"
+    http="$(curl -4 -sS --socks5-hostname "127.0.0.1:$port" --connect-timeout 10 --max-time 40 \
+      -o "$ip_file" -w '%{http_code}' https://api.ipify.org 2>/dev/null)" || rc=$?
+    PROBE_RC="$rc"; PROBE_HTTP="$http"
+    PROBE_IP="$(tr -d '[:space:]' < "$ip_file" 2>/dev/null || true)"
+    rc=0
+    curl -4 -sS --socks5-hostname "127.0.0.1:$port" --connect-timeout 10 --max-time 40 \
+      -o "$trace_file" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || rc=$?
+    PROBE_WARP="$(grep -m1 '^warp=' "$trace_file" 2>/dev/null | cut -d= -f2- || true)"
+    PROBE_LOC="$(grep -m1 '^loc=' "$trace_file" 2>/dev/null | cut -d= -f2- || true)"
+    PROBE_COLO="$(grep -m1 '^colo=' "$trace_file" 2>/dev/null | cut -d= -f2- || true)"
+    PROBE_TRACE_RC="$rc"
+    if [[ "$PROBE_RC" == 0 && "$PROBE_HTTP" == 200 && "$PROBE_TRACE_RC" == 0 ]] && is_ipv4 "$PROBE_IP"; then
+      return 0
+    fi
+    (( attempt == 1 )) || break
+    sleep 2
+  done
 }
 
 is_ipv4() { python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$1" 2>/dev/null; }

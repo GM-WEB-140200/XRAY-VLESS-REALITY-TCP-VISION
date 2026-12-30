@@ -8,10 +8,10 @@
 set -Eeuo pipefail
 umask 077
 
-readonly RELEASE_TAG="v1.1.0"
+readonly RELEASE_TAG="v1.1.1"
 readonly PAYLOAD_ASSET="xray-reality-installer-${RELEASE_TAG}.tar.gz"
 readonly PAYLOAD_URL="https://github.com/GM-WEB-140200/XRAY-VLESS-REALITY-TCP-VISION/releases/download/${RELEASE_TAG}/${PAYLOAD_ASSET}"
-readonly PAYLOAD_SHA256="01f6560053ee13eaa165a910378c6e6dd1a14734ff4aebdb033bba7aba69573c"
+readonly PAYLOAD_SHA256="763fa6904f571f10320f2b1614923921d13b55a78c0469e983da7a1a12d19a49"
 
 die() { printf '\n[ОШИБКА] %s\n' "$*" >&2; exit 1; }
 

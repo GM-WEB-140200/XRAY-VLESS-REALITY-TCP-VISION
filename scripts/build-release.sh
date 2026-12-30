@@ -11,7 +11,7 @@ umask 022
 export LC_ALL=C
 
 ROOT="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-VERSION="${1:-1.1.0}"
+VERSION="${1:-1.1.1}"
 OUT_DIR="${2:-$ROOT/dist}"
 NAME="xray-reality-installer"
 ASSET="xray-reality-installer-v${VERSION}.tar.gz"

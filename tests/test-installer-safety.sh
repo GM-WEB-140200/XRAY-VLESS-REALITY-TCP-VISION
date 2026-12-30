@@ -73,6 +73,11 @@ assert_contains '^readonly GEOSITE_SHA256="[0-9a-f]{64}"$' "$ROOT/installer/main
 assert_contains 'SHA-256 geoip\.dat не совпал' "$ROOT/installer/main.sh" "installer must abort on geoip.dat hash mismatch"
 assert_contains 'SHA-256 geosite\.dat не совпал' "$ROOT/installer/main.sh" "installer must abort on geosite.dat hash mismatch"
 
+# --- Installer modules load and --help works without touching the host ------
+if ! bash "$ROOT/installer/main.sh" --help >/dev/null 2>&1; then
+  fail "installer/main.sh must load its modules and print --help without errors"
+fi
+
 # --- Preflight before modifications -----------------------------------------
 main_file="$ROOT/installer/main.sh"
 line_of() { grep -n -m1 -E -- "$1" "$2" | cut -d: -f1; }
@@ -89,6 +94,8 @@ assert_contains 'port_443_in_use' "$main_file" "preflight must check TCP/443"
 assert_contains 'x-ui\|marzban\|hiddify\|sing-box\|v2ray' "$main_file" "preflight must detect existing VPN panels"
 assert_contains 'sshd -T|SSH_CONNECTION' "$main_file" "preflight must preserve/record SSH port"
 assert_contains 'ufw allow "\$\{port\}/tcp"' "$main_file" "UFW setup must preserve SSH ports"
+assert_contains '/dev/tcp/162\.159\.198\.2/443' "$main_file" "preflight must test raw TCP reachability of the MASQUE endpoint"
+assert_not_contains 'curl[^#]*--resolve[^#]*162\.159\.198\.2' "$main_file" "preflight must not verify HTTPS against the non-public MASQUE endpoint certificate"
 assert_contains 'ufw allow 443/tcp' "$main_file" "UFW setup must allow TCP/443"
 assert_contains 'ssh.*не закрывай|SSH.*не закрывай|SSH-доступ не закрывай' "$main_file" "installer must warn about provider firewall/SSH"
 if grep -Eq 'ufw (delete|reset|disable)|rm -rf /etc/ssh|systemctl (stop|disable) ssh' "$main_file"; then

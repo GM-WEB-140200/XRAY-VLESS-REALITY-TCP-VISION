@@ -14,12 +14,12 @@
 ## Установка одной командой
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/GM-WEB-140200/XRAY-VLESS-REALITY-TCP-VISION/v1.1.0/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/GM-WEB-140200/XRAY-VLESS-REALITY-TCP-VISION/v1.1.1/install.sh | sudo bash
 ```
 
-`install.sh` — загрузчик: он скачивает закреплённый payload релиза `v1.1.0` по HTTPS, сверяет SHA-256 с зашитым в загрузчик значением и запускает интерактивный установщик. Ветка `main` не используется.
+`install.sh` — загрузчик: он скачивает закреплённый payload релиза `v1.1.1` по HTTPS, сверяет SHA-256 с зашитым в загрузчик значением и запускает интерактивный установщик. Ветка `main` не используется.
 
-> Почему `v1.1.0`, а не `v1.0.0`: тег и релиз `v1.0.0` уже заняты старым состоянием `main` (до появления WARP MASQUE и нового установщика). Они не перезаписываются; новый установщик публикуется отдельным тегом `v1.1.0`.
+> Почему `v1.1.1`: тег `v1.0.0` уже занят старым состоянием `main` (до появления WARP MASQUE и нового установщика) и не перезаписывается. В `v1.1.0` проверка на чистой Ubuntu 24.04 выявила конфликт `readonly ROOT_DIR` при загрузке модулей и ложную проверку TLS-сертификата MASQUE endpoint в preflight; они исправлены в `v1.1.1`. Релиз `v1.1.0` сохранён как исторический.
 
 ### Что нужно
 
@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/GM-WEB-140200/XRAY-VLESS-REALITY-TC
 - Рабочая немецкая VLESS-ссылка (`security=reality`, `type=tcp`, `flow=xtls-rprx-vision`).
 - Согласие с условиями Cloudflare WARP Free: <https://www.cloudflare.com/application/terms/>.
 
-Установщик **сначала выполняет preflight** и при несовместимости завершается до изменений: проверяет ОС/архитектуру, RAM/диск, занятость TCP/443, существующие Xray/VPN-панели/конфиги/процессы/WireGuard-интерфейсы, SSH-порты, DNS и HTTPS-доступность Cloudflare API, MASQUE endpoint и `api.ipify.org`. Он ничего не удаляет и не останавливает чужие сервисы.
+Установщик **сначала выполняет preflight** и при несовместимости завершается до изменений: проверяет ОС/архитектуру, RAM/диск, занятость TCP/443, существующие Xray/VPN-панели/конфиги/процессы/WireGuard-интерфейсы, SSH-порты, DNS, HTTPS-доступность Cloudflare API/сайта и `api.ipify.org`, а также TCP-доступность MASQUE endpoint. Он ничего не удаляет и не останавливает чужие сервисы.
 
 ### Интерактивные вопросы
 
@@ -62,7 +62,7 @@ curl -fsSL https://raw.githubusercontent.com/GM-WEB-140200/XRAY-VLESS-REALITY-TC
 Пример (параметры передаются загрузчику после `-s --`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/GM-WEB-140200/XRAY-VLESS-REALITY-TCP-VISION/v1.1.0/install.sh \
+curl -fsSL https://raw.githubusercontent.com/GM-WEB-140200/XRAY-VLESS-REALITY-TCP-VISION/v1.1.1/install.sh \
   | sudo bash -s -- --non-interactive --accept-tos \
       --endpoint vpn.example.com --target landvps.ru \
       --germany-link-file /root/germany.vless --client-name main
@@ -173,7 +173,7 @@ sudo bash /usr/local/lib/xray-reality/uninstall.sh
 Если установка прервалась до установки модулей (например, на этапе загрузки), тот же скрипт можно запустить из релиза:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/GM-WEB-140200/XRAY-VLESS-REALITY-TCP-VISION/v1.1.0/uninstall.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/GM-WEB-140200/XRAY-VLESS-REALITY-TCP-VISION/v1.1.1/uninstall.sh | sudo bash
 ```
 
 Скрипт спрашивает подтверждение (или `--yes` для неинтерактивного запуска), останавливает/отключает `xray`, удаляет только известные файлы проекта (`/usr/local/etc/xray`, `/usr/local/share/xray`, `/etc/xray-reality-menu`, `/usr/local/lib/xray-reality`, бинарник/launcher и unit). SSH, UFW, системные пакеты и системный пользователь `xray` не удаляются. При необходимости правило UFW для 443/tcp удали вручную.
@@ -188,7 +188,7 @@ curl -fsSL https://raw.githubusercontent.com/GM-WEB-140200/XRAY-VLESS-REALITY-TC
 - `health/check-cascade.sh` — реальные проверки A/B/C на установленном сервере.
 - `health/safe-report.sh` — безопасный диагностический отчёт.
 - CI (`.github/workflows/validate-shell.yml`): `bash -n`, ShellCheck, Python unit-тесты, закреплённый Xray v26.12.22 с проверкой SHA-256, закреплённые geo-файлы с проверкой SHA-256, фикстуры, `xray run -test`. CI использует только синтетические ключи/фикстуры и не содержит боевых секретов.
-- `scripts/build-release.sh 1.1.0` собирает детерминированный архив payload (`xray-reality-installer-v1.1.0.tar.gz`) без `install.sh`; SHA-256 архива закрепляется в `install.sh` (поэтому хеш и загрузчик не образуют циклическую зависимость).
+- `scripts/build-release.sh 1.1.1` собирает детерминированный архив payload (`xray-reality-installer-v1.1.1.tar.gz`) без `install.sh`; SHA-256 архива закрепляется в `install.sh` (поэтому хеш и загрузчик не образуют циклическую зависимость).
 
 Локальный запуск:
 

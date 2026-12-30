@@ -6,10 +6,10 @@ set -Eeuo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
-readonly SCRIPT_DIR ROOT_DIR
+readonly SCRIPT_DIR
+# lib/common.sh derives and marks ROOT_DIR readonly; do not predefine it here.
 # shellcheck source=../lib/common.sh
-. "$ROOT_DIR/lib/common.sh"
+. "$SCRIPT_DIR/../lib/common.sh"
 # shellcheck source=../warp/warp-lib.sh
 . "$ROOT_DIR/warp/warp-lib.sh"
 # shellcheck source=../cascade/cascade-lib.sh
@@ -45,7 +45,7 @@ usage() {
 Установщик Xray VLESS REALITY + Cloudflare WARP MASQUE + Germany REALITY.
 
 Интерактивный запуск (основной):
-  curl -fsSL https://raw.githubusercontent.com/GM-WEB-140200/XRAY-VLESS-REALITY-TCP-VISION/v1.1.0/install.sh | sudo bash
+  curl -fsSL https://raw.githubusercontent.com/GM-WEB-140200/XRAY-VLESS-REALITY-TCP-VISION/v1.1.1/install.sh | sudo bash
 
 Необязательные параметры для автоматизации:
   --endpoint ADDR             IP или домен российского VPS для клиентских ссылок
@@ -211,11 +211,20 @@ preflight_clean_server() {
   local http_code
   http_code="$(curl -sS --connect-timeout 10 --max-time 25 -o /dev/null -w '%{http_code}' https://api.devices.cloudflare.com/ 2>/dev/null || true)"
   [[ "$http_code" =~ ^[234][0-9][0-9]$ ]] || die "Cloudflare API api.devices.cloudflare.com недоступен по HTTPS (HTTP ${http_code:-000})."
-  http_code="$(curl -sS --connect-timeout 10 --max-time 25 --resolve www.cloudflare.com:443:162.159.198.2 -o /dev/null -w '%{http_code}' https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
-  [[ "$http_code" == "200" ]] || die "WARP MASQUE endpoint 162.159.198.2:443 (SNI www.cloudflare.com) недоступен (HTTP ${http_code:-000}). WireGuard не используется как основной транспорт."
+  # Cloudflare's MASQUE/WARP endpoint on 162.159.198.2:443 presents a
+  # Cloudflare-client certificate that is not chained to the public web PKI,
+  # so probing it with verified HTTPS would fail even when MASQUE works.
+  # Check public Cloudflare HTTPS with normal verification and the MASQUE
+  # endpoint's TCP reachability separately. MASQUE itself keeps TLS
+  # verification enabled (no insecure flags) and is proven by the live A/B/C test.
+  http_code="$(curl -sS --connect-timeout 10 --max-time 25 -o /dev/null -w '%{http_code}' https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+  [[ "$http_code" == "200" ]] || die "Cloudflare HTTPS (www.cloudflare.com) недоступен (HTTP ${http_code:-000}). Проверь сеть/DNS сервера."
+  if ! timeout 8 bash -c 'exec 3<>/dev/tcp/162.159.198.2/443' 2>/dev/null; then
+    die "WARP MASQUE endpoint 162.159.198.2:443 недоступен по TCP. WireGuard не используется как основной транспорт."
+  fi
   http_code="$(curl -sS --connect-timeout 10 --max-time 25 -o /dev/null -w '%{http_code}' https://api.ipify.org 2>/dev/null || true)"
   [[ "$http_code" == "200" ]] || die "api.ipify.org недоступен (HTTP ${http_code:-000}); проверка внешнего IP невозможна."
-  log_preflight "Сеть: DNS и HTTPS до Cloudflare API/MASQUE endpoint проверены"
+  log_preflight "Сеть: DNS, HTTPS Cloudflare и TCP-доступность MASQUE endpoint проверены"
 }
 
 ensure_packages() {
@@ -607,14 +616,18 @@ configure_firewall() {
     return 0
   fi
   local port
-  for port in "${SSH_PORTS[@]}"; do
+  local -a ssh_ports=("${SSH_PORTS[@]}")
+  # If sshd could not be queried, keep the default port open rather than
+  # enabling a UFW rule set that could lock the operator out.
+  ((${#ssh_ports[@]} > 0)) || ssh_ports=(22)
+  for port in "${ssh_ports[@]}"; do
     ufw allow "${port}/tcp" comment 'SSH safeguard (installer)' >/dev/null \
       || die "Не удалось сохранить правило UFW для SSH-порта $port. Изменения firewall остановлены."
   done
   ufw allow 443/tcp comment 'Xray REALITY (installer)' >/dev/null \
     || die "Не удалось добавить правило UFW для TCP/443."
   ufw reload >/dev/null 2>&1 || true
-  info "UFW: SSH-порты (${SSH_PORTS[*]:-22}) и TCP/443 разрешены. Внешний firewall провайдера настраивается отдельно."
+  info "UFW: SSH-порты (${ssh_ports[*]}) и TCP/443 разрешены. Внешний firewall провайдера настраивается отдельно."
 }
 
 start_service() {
