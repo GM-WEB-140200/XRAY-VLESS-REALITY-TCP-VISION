@@ -1,0 +1,65 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    },
+    {
+      "tag": "warp-out",
+      "protocol": "masque",
+      "settings": {
+        "address": "162.159.198.2",
+        "port": 443,
+        "remoteDNS": ["1.1.1.1", "1.0.0.1"]
+      },
+      "streamSettings": {
+        "network": "masque",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "www.cloudflare.com",
+          "alpn": ["h2"]
+        },
+        "masqueSettings": {
+          "warp": {
+            "privateKey": "SYNTHETIC_TEST_PLACEHOLDER (BEGIN PRIVATE KEY injected at runtime)",
+            "publicKey": "SYNTHETIC_TEST_PLACEHOLDER (BEGIN PUBLIC KEY injected at runtime)",
+            "address": [
+              "172.16.0.2",
+              "2606:4700:110:8a7e:e791:f27:2c49:6b3b"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "tag": "cascade-germany",
+      "protocol": "vless",
+      "settings": {
+        "address": "192.0.2.10",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "example.com",
+          "fingerprint": "chrome",
+          "password": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "shortId": "0123456789abcdef",
+          "spiderX": "/"
+        },
+        "sockopt": {
+          "dialerProxy": "warp-out",
+          "domainStrategy": "ForceIPv4"
+        }
+      }
+    }
+  ]
+}

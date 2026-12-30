@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Safely refresh geoip.dat/geosite.dat used by cascade routing.
 set -Eeuo pipefail
+umask 077
 
 readonly CONFIG="/usr/local/etc/xray/config.json"
 readonly XRAY_BIN="/usr/local/bin/xray"
 readonly GEO_DIR="/usr/local/share/xray"
 readonly BACKUP_DIR="/usr/local/etc/xray/backups"
+# xray run -test below is executed outside the systemd unit, so point it at the
+# installed geo assets explicitly instead of relying on the current directory.
+export XRAY_LOCATION_ASSET="$GEO_DIR"
 readonly GEOIP_URL="https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/geoip.dat"
 readonly GEOSITE_URL="https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/geosite.dat"
 
@@ -27,10 +31,10 @@ for file in geoip.dat geosite.dat; do
     geosite.dat) url="$GEOSITE_URL" ;;
   esac
   info "Скачиваю $file"
-  curl --fail --location --show-error --retry 3 --retry-all-errors \
+  curl --fail --location --show-error --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-all-errors \
     --connect-timeout 20 --max-time 300 --output "$work/$file" "$url" \
     || die "Не удалось скачать $file."
-  [[ -s "$work/$file" ]] || die "Скачан пустой файл $file."
+  [[ "$(stat -c %s "$work/$file")" -gt 1048576 ]] || die "Скачанный $file выглядит повреждённым (слишком маленький)."
 done
 
 stamp="$(date -u +%Y%m%dT%H%M%SZ).$$"

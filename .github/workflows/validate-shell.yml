@@ -1,17 +1,27 @@
-name: Validate shell scripts
+name: Validate installer and fail-closed cascade
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  bash-checks:
-    runs-on: ubuntu-latest
+  shell-and-unit-tests:
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck jq openssl python3 unzip curl ca-certificates
+
       - name: Bash syntax
         shell: bash
         run: |
@@ -19,12 +29,76 @@ jobs:
           while IFS= read -r -d '' file; do
             echo "Checking $file"
             bash -n "$file"
-          done < <(find . -type f -name '*.sh' -print0)
+          done < <(find . -type f -name '*.sh' -not -path './.git/*' -print0)
+
       - name: ShellCheck
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y shellcheck
           set -euo pipefail
           while IFS= read -r -d '' file; do
+            echo "ShellCheck $file"
             shellcheck --severity=warning "$file"
-          done < <(find . -type f -name '*.sh' -print0)
+          done < <(find . -type f -name '*.sh' -not -path './.git/*' -print0)
+
+      - name: Python unit tests (deployment/parser/MASQUE fixtures)
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Installer safety checks
+        run: bash tests/test-installer-safety.sh
+
+  xray-masque-config:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends jq openssl python3 unzip curl ca-certificates
+
+      - name: Download pinned Xray v26.12.22 and verify SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/xray-pin"
+          mkdir -p "$tmp"
+          url="https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-64.zip"
+          expected="70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"
+          curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --retry 4 --retry-delay 2 --connect-timeout 20 --max-time 300 \
+            -o "$tmp/xray.zip" "$url"
+          printf '%s  %s\n' "$expected" "$tmp/xray.zip" | sha256sum --check -
+          unzip -q "$tmp/xray.zip" -d "$tmp/unpacked"
+          xray_bin="$(find "$tmp/unpacked" -type f -name xray -print -quit)"
+          chmod 0755 "$xray_bin"
+          version="$("$xray_bin" version)"
+          printf '%s\n' "${version%%$'\n'*}"
+          grep -q 'Xray 26.12.22 ' <<< "$version"
+          echo "XRAY_BIN=$xray_bin" >> "$GITHUB_ENV"
+
+      - name: Download RU geo assets for xray run -test
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/xray-assets"
+          mkdir -p "$assets"
+          commit="20ca880fb8adfb883ba4d1e7f77078b8d5c3bf74"
+          base="https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/$commit"
+          for entry in \
+            "geoip.dat f945a388dc8591df663736c797ae35c0942ef13285d8c6ff931feab3d16dfccf" \
+            "geosite.dat 2a191db8e4db4341c6a37d7af47309350e56e67a8442beeb05617a5e6641f500"; do
+            set -- $entry
+            file="$1"; expected="$2"
+            curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --tlsv1.2 \
+              --retry 4 --retry-delay 2 --connect-timeout 20 --max-time 300 \
+              -o "$assets/$file" "$base/$file"
+            printf '%s  %s\n' "$expected" "$assets/$file" | sha256sum --check -
+          done
+          echo "XRAY_LOCATION_ASSET=$assets" >> "$GITHUB_ENV"
+
+      - name: WARP MASQUE and legacy WireGuard validator/config checks
+        run: bash tests/test-warp-transport.sh
+
+      - name: Generated fail-closed config passes xray run -test and Python tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
